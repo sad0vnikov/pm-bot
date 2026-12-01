@@ -1,0 +1,47 @@
+[project]
+name = "pm-bot"
+version = "0.1.0"
+description = "Telegram bot for maintaining Markdown project documents"
+authors = [{name = "PM Bot contributors"}]
+readme = "README.md"
+requires-python = ">=3.12,<4"
+dependencies = [
+    "httpx>=0.28,<1",
+    "openai>=2,<3",
+    "pydantic>=2.10,<3",
+    "pydantic-settings>=2.7,<3",
+    "pyjwt[crypto]>=2.10,<3",
+]
+
+[project.scripts]
+pm-bot = "pm_bot.main:main"
+
+[tool.poetry]
+packages = [{include = "pm_bot", from = "src"}]
+
+[tool.poetry.group.dev.dependencies]
+ruff = ">=0.11,<1"
+mypy = ">=1.15,<3"
+pytest = ">=8,<10"
+pytest-asyncio = ">=1,<2"
+pytest-cov = ">=6,<8"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[build-system]
+requires = ["poetry-core>=2,<3"]
+build-backend = "poetry.core.masonry.api"

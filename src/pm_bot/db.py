@@ -1,0 +1,279 @@
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from pm_bot.domain import (
+    CONTEXT_MESSAGES,
+    DAY,
+    MAX_BATCH_WAIT,
+    QUIET_PERIOD,
+    Binding,
+    Note,
+    Operation,
+    Project,
+    Room,
+)
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS projects (
+    slug TEXT PRIMARY KEY, repository TEXT NOT NULL, branch TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS files (
+    slug TEXT REFERENCES projects(slug), path TEXT NOT NULL, PRIMARY KEY (slug, path)
+);
+CREATE TABLE IF NOT EXISTS bindings (
+    chat INTEGER PRIMARY KEY, slug TEXT NOT NULL REFERENCES projects(slug), id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inbox (
+    id INTEGER PRIMARY KEY, received_at INTEGER NOT NULL, payload TEXT
+);
+CREATE TABLE IF NOT EXISTS polling (
+    key INTEGER PRIMARY KEY CHECK (key = 1), last_id INTEGER NOT NULL, last_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    chat INTEGER NOT NULL, thread INTEGER NOT NULL, id INTEGER NOT NULL, version INTEGER NOT NULL,
+    date INTEGER NOT NULL, body TEXT NOT NULL, queued_at INTEGER, author INTEGER,
+    PRIMARY KEY (chat, thread, id)
+);
+CREATE INDEX IF NOT EXISTS messages_queue ON messages(queued_at) WHERE queued_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS review_retries (
+    chat INTEGER NOT NULL, thread INTEGER NOT NULL, ready_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL, PRIMARY KEY (chat, thread)
+);
+CREATE TABLE IF NOT EXISTS operations (
+    id TEXT PRIMARY KEY, chat INTEGER NOT NULL, thread INTEGER NOT NULL,
+    created_at INTEGER NOT NULL, status TEXT NOT NULL, next_at INTEGER, payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS operations_due ON operations(next_at) WHERE next_at IS NOT NULL;
+"""
+
+
+class Store:
+    def __init__(self, path: Path) -> None:
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.db.close()
+
+    def create_project(self, slug: str, repository: str, branch: str) -> bool:
+        with self.db:
+            return (
+                self.db.execute(
+                    "INSERT OR IGNORE INTO projects VALUES (?, ?, ?)", (slug, repository, branch)
+                ).rowcount
+                == 1
+            )
+
+    def project(self, slug: str) -> Project | None:
+        row = self.db.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if row is None:
+            return None
+        paths = tuple(
+            row["path"]
+            for row in self.db.execute(
+                "SELECT path FROM files WHERE slug = ? ORDER BY path", (slug,)
+            )
+        )
+        return Project(row["slug"], row["repository"], row["branch"], paths)
+
+    def set_file(self, slug: str, path: str, allowed: bool) -> bool:
+        with self.db:
+            query = (
+                "INSERT OR IGNORE INTO files VALUES (?, ?)"
+                if allowed
+                else "DELETE FROM files WHERE slug = ? AND path = ?"
+            )
+            return self.db.execute(query, (slug, path)).rowcount == 1
+
+    def binding(self, room: Room) -> Binding | None:
+        row = self.db.execute("SELECT * FROM bindings WHERE chat = ?", (room.chat_id,)).fetchone()
+        if row is None:
+            return None
+        project = self.project(row["slug"])
+        assert project is not None
+        return Binding(row["id"], room, project)
+
+    def bind(self, chat: int, slug: str) -> bool:
+        with self.db:
+            return (
+                self.db.execute(
+                    "INSERT OR IGNORE INTO bindings VALUES (?, ?, ?)", (chat, slug, uuid4().hex)
+                ).rowcount
+                == 1
+            )
+
+    def unbind(self, chat: int) -> bool:
+        with self.db:
+            removed = self.db.execute("DELETE FROM bindings WHERE chat = ?", (chat,)).rowcount == 1
+            if removed:
+                self.db.execute("DELETE FROM messages WHERE chat = ?", (chat,))
+                self.db.execute("DELETE FROM operations WHERE chat = ?", (chat,))
+                self.db.execute("DELETE FROM review_retries WHERE chat = ?", (chat,))
+            return removed
+
+    def poll_offset(self, now: int) -> int | None:
+        row = self.db.execute("SELECT * FROM polling WHERE key = 1").fetchone()
+        if row is None or now - row["last_at"] >= 6 * DAY:
+            return None
+        return int(row["last_id"]) + 1
+
+    def ingest(self, updates: list[dict[str, Any]], now: int) -> None:
+        if not updates:
+            return
+        with self.db:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO inbox VALUES (?, ?, ?)",
+                ((int(update["update_id"]), now, json.dumps(update)) for update in updates),
+            )
+            self.db.execute(
+                """INSERT INTO polling VALUES (1, ?, ?) ON CONFLICT(key)
+                   DO UPDATE SET last_id = excluded.last_id, last_at = excluded.last_at""",
+                (max(int(update["update_id"]) for update in updates), now),
+            )
+
+    def next_update(self) -> tuple[int, str] | None:
+        row = self.db.execute(
+            "SELECT id, payload FROM inbox WHERE payload IS NOT NULL ORDER BY id LIMIT 1"
+        ).fetchone()
+        return (int(row["id"]), str(row["payload"])) if row is not None else None
+
+    def finish_update(self, update_id: int) -> None:
+        with self.db:
+            self.db.execute("UPDATE inbox SET payload = NULL WHERE id = ?", (update_id,))
+
+    def remember(self, room: Room, note: Note) -> None:
+        with self.db:
+            self.db.execute(
+                """INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(chat, thread, id) DO UPDATE SET
+                   version = excluded.version, body = excluded.body, queued_at = excluded.queued_at
+                   WHERE messages.version != excluded.version""",
+                (
+                    room.chat_id,
+                    room.thread_id,
+                    note.message_id,
+                    note.version,
+                    note.date,
+                    note.text,
+                    note.queued_at,
+                    note.author_id,
+                ),
+            )
+
+    def context(self, room: Room, now: int, through: int | None = None) -> list[Note]:
+        rows = self.db.execute(
+            """SELECT * FROM messages WHERE chat = ? AND thread = ? AND date > ?
+               AND (? IS NULL OR id <= ?) ORDER BY id DESC LIMIT ?""",
+            (room.chat_id, room.thread_id, now - DAY, through, through, CONTEXT_MESSAGES),
+        ).fetchall()
+        return [
+            Note(
+                row["id"], row["body"], row["version"], row["date"], row["queued_at"], row["author"]
+            )
+            for row in reversed(rows)
+        ]
+
+    def invalidate_source(self, room: Room, message_id: int, version: int) -> None:
+        rows = self.db.execute(
+            """SELECT payload FROM operations WHERE chat = ? AND thread = ?
+               AND status IN ('pending', 'replan')""",
+            (room.chat_id, room.thread_id),
+        ).fetchall()
+        for row in rows:
+            op = Operation.model_validate_json(row["payload"])
+            cited = op.sources.get(message_id)
+            if cited is not None and cited != version:
+                op.status = "closed"
+                op.next_at = None
+                op.changes = {}
+                self.save(op)
+
+    def source_changed(self, op: Operation) -> bool:
+        for message_id, version in op.sources.items():
+            row = self.db.execute(
+                "SELECT version FROM messages WHERE chat = ? AND thread = ? AND id = ?",
+                (op.chat_id, op.thread_id, message_id),
+            ).fetchone()
+            if row is not None and row["version"] != version:
+                return True
+        return False
+
+    def due_room(self, now: int, *, allow_quiet: bool = True) -> Room | None:
+        row = self.db.execute(
+            """SELECT m.chat, m.thread FROM messages m
+               LEFT JOIN review_retries r ON r.chat = m.chat AND r.thread = m.thread
+               WHERE m.queued_at IS NOT NULL AND COALESCE(r.ready_at, 0) <= ?
+               GROUP BY m.chat, m.thread
+               HAVING min(m.queued_at) + ? <= ? OR (? AND max(m.queued_at) + ? <= ?)
+               ORDER BY min(m.queued_at) LIMIT 1""",
+            (now, MAX_BATCH_WAIT, now, allow_quiet, QUIET_PERIOD, now),
+        ).fetchone()
+        return Room(row["chat"], row["thread"]) if row else None
+
+    def defer_review(self, room: Room, now: int) -> int:
+        with self.db:
+            row = self.db.execute(
+                """INSERT INTO review_retries VALUES (?, ?, ?, 1)
+                   ON CONFLICT(chat, thread) DO UPDATE SET
+                   attempts = attempts + 1, ready_at = excluded.ready_at
+                   RETURNING attempts""",
+                (room.chat_id, room.thread_id, now + 60),
+            ).fetchone()
+        return int(row["attempts"])
+
+    def consume_batch(self, room: Room, through: int) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE messages SET queued_at = NULL "
+                "WHERE chat = ? AND thread = ? AND queued_at <= ?",
+                (room.chat_id, room.thread_id, through),
+            )
+
+            self.db.execute(
+                "DELETE FROM review_retries WHERE chat = ? AND thread = ?",
+                (room.chat_id, room.thread_id),
+            )
+
+    def save(self, op: Operation) -> None:
+        with self.db:
+            self.db.execute(
+                """INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id)
+                   DO UPDATE SET status = excluded.status, next_at = excluded.next_at,
+                   payload = excluded.payload""",
+                (
+                    op.id,
+                    op.chat_id,
+                    op.thread_id,
+                    op.created_at,
+                    op.status,
+                    op.next_at,
+                    op.model_dump_json(),
+                ),
+            )
+
+    def operation(self, op_id: str) -> Operation | None:
+        row = self.db.execute("SELECT payload FROM operations WHERE id = ?", (op_id,)).fetchone()
+        return Operation.model_validate_json(row["payload"]) if row else None
+
+    def due_operation(self, now: int) -> Operation | None:
+        row = self.db.execute(
+            "SELECT payload FROM operations WHERE next_at <= ? ORDER BY next_at, id LIMIT 1", (now,)
+        ).fetchone()
+        return Operation.model_validate_json(row["payload"]) if row else None
+
+    def prune(self, now: int) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM messages WHERE date <= ?", (now - DAY,))
+            self.db.execute(
+                "DELETE FROM inbox WHERE received_at <= ? AND payload IS NULL", (now - 2 * DAY,)
+            )
+            self.db.execute(
+                "DELETE FROM operations WHERE status IN ('pending', 'closed') AND created_at <= ?",
+                (now - DAY,),
+            )

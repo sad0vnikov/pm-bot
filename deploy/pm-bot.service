@@ -1,0 +1,23 @@
+[Unit]
+Description=Telegram PM bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=pm-bot
+Group=pm-bot
+WorkingDirectory=/opt/pm-bot
+EnvironmentFile=/etc/pm-bot/bot.env
+ExecStart=/opt/pm-bot/.venv/bin/pm-bot
+StateDirectory=pm-bot
+UMask=0077
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

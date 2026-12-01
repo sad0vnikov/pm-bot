@@ -1,0 +1,615 @@
+import logging
+import re
+import shlex
+import time
+from collections.abc import Callable
+from difflib import unified_diff
+from hashlib import sha256
+from typing import Literal, Protocol
+from uuid import NAMESPACE_OID, uuid5
+
+from pm_bot.db import Store
+from pm_bot.domain import (
+    DAY,
+    MAX_EDIT_BYTES,
+    Binding,
+    Conflict,
+    Decision,
+    EditPlan,
+    Note,
+    Operation,
+    OutcomeUnknown,
+    Project,
+    Room,
+    ServiceError,
+    UserError,
+    apply_edits,
+    validate_path,
+)
+from pm_bot.github import CommitLookup, branch_name, repository_name
+from pm_bot.telegram import Message, Update
+
+log = logging.getLogger(__name__)
+ADMIN_COMMANDS = {"project_create", "project_file_add", "project_file_remove"}
+PROPOSAL_COMMANDS = {"approve", "reject", "resend"}
+MAX_ATTEMPTS = 3
+SUMMARY = "@summary"
+
+
+class Messenger(Protocol):
+    async def send(self, room: Room, text: str) -> None: ...
+
+    async def document(
+        self,
+        room: Room,
+        path: str,
+        content: str,
+        mime: Literal["text/markdown", "text/plain"],
+        *,
+        caption: str | None = None,
+    ) -> None: ...
+
+
+class Documents(Protocol):
+    async def head(self, project: Project) -> str: ...
+
+    async def read(self, project: Project, sha: str, paths: list[str]) -> dict[str, str | None]: ...
+
+    async def commit(
+        self, project: Project, base: str, operation_id: str, changes: dict[str, str]
+    ) -> str: ...
+
+    async def lookup(self, project: Project, base: str, operation_id: str) -> CommitLookup: ...
+
+
+class Editor(Protocol):
+    async def classify(
+        self,
+        mode: str,
+        request: str,
+        notes: list[Note],
+        trigger_ids: list[int],
+        paths: tuple[str, ...],
+    ) -> Decision: ...
+
+    async def edit(
+        self, decision: Decision, request: str, notes: list[Note], originals: dict[str, str | None]
+    ) -> EditPlan: ...
+
+
+def operation_id(*parts: str | int) -> str:
+    return uuid5(NAMESPACE_OID, "/".join(str(part) for part in parts)).hex
+
+
+def parse_command(text: str, bot_username: str) -> tuple[str | None, str]:
+    match = re.fullmatch(r"/(\w{1,32})(?:@(\w+))?(?:\s+([\s\S]*))?", text)
+    if not match:
+        return None, text
+    command, to, args = match.groups()
+    if to and to.casefold() != bot_username.casefold():
+        return "", ""
+    return command.casefold(), (args or "").strip()
+
+
+def request_from(message: Message, text: str) -> str:
+    reply = message.reply_to_message
+    if reply and (reply.text or reply.caption):
+        instruction = text or "Обнови проектные документы по сообщению ниже."
+        return f"{instruction}\n\nСообщение, на которое ответили:\n{reply.text or reply.caption}"
+    return text
+
+
+def transcript_sources(room: Room, op: Operation) -> str:
+    source_ids = list(op.sources)[:5]
+    chat_id = str(room.chat_id)
+    if chat_id.startswith("-100"):
+        return "\n".join(f"https://t.me/c/{chat_id[4:]}/{item}" for item in source_ids)
+    return ", ".join(f"#{item}" for item in source_ids)
+
+
+class Bot:
+    def __init__(
+        self,
+        store: Store,
+        messenger: Messenger,
+        documents: Documents,
+        editor: Editor,
+        *,
+        username: str,
+        project_operator_id: int,
+        bind_admin_username: str,
+        clock: Callable[[], int] = lambda: int(time.time()),
+    ) -> None:
+        self.store = store
+        self.messenger = messenger
+        self.documents = documents
+        self.editor = editor
+        self.username = username
+        self.project_operator_id = project_operator_id
+        self.bind_admin_username = bind_admin_username
+        self.now = clock
+
+    async def tell(self, room: Room, text: str) -> None:
+        try:
+            await self.messenger.send(room, text)
+        except ServiceError:
+            log.warning("Telegram text delivery failed")
+
+    async def handle(self, update: Update) -> None:
+        message = update.message or update.edited_message
+        if message is None or not message.text or not message.human:
+            return
+        edited = update.message is None
+        if edited and message.chat.type in {"group", "supergroup"}:
+            self.store.invalidate_source(message.room, message.message_id, update.update_id)
+        if message.date <= self.now() - DAY:
+            return
+        try:
+            await self._route(message, update.update_id, edited=edited)
+        except (UserError, ServiceError) as error:
+            await self.tell(message.room, str(error))
+
+    async def _route(self, message: Message, version: int, *, edited: bool) -> None:
+        sender = message.sender
+        assert sender is not None
+        text = (message.text or "").strip()
+        command, args = parse_command(text, self.username)
+        room = message.room
+        if message.chat.type == "private":
+            if edited:
+                return
+            if command in {"start", "help"}:
+                await self.tell(
+                    room,
+                    "В группе используйте /update для правки документов. "
+                    "Оператор настраивает проект командами /project_create, "
+                    "/project_file_add и /project_file_remove.",
+                )
+            elif command in ADMIN_COMMANDS:
+                if sender.id != self.project_operator_id:
+                    raise UserError("Эта команда доступна оператору проектов.")
+                await self.manage_project(room, command, args)
+            return
+        if message.chat.type not in {"group", "supergroup"}:
+            return
+        if command in {"bind", "unbind"} and not edited:
+            allowed = self.bind_admin_username
+            if not allowed or (sender.username or "").casefold() != allowed:
+                raise UserError("Эта команда доступна пользователю, указанному в настройках бота.")
+            await self.manage_binding(room, command, args)
+            return
+        if command in {"start", "help"} and not edited:
+            await self.tell(
+                room,
+                "Используйте /update <правка> или ответьте на сообщение командой /update. "
+                "Предложения принимаются через /approve <id> и отклоняются через /reject <id>.",
+            )
+            return
+        binding = self.store.binding(room)
+        if binding is None:
+            if command in {"update", *PROPOSAL_COMMANDS} and not edited:
+                raise UserError("Этот чат ещё не привязан к проекту.")
+            return
+        if command in PROPOSAL_COMMANDS and not edited:
+            await self.proposal_command(binding, command, args)
+            return
+
+        explicit = command == "update" or (command is None and message.addresses(self.username))
+        if explicit:
+            instruction = args if command == "update" else text
+            request = request_from(message, instruction)
+        elif command is None:
+            request = text
+        elif edited:
+            self.store.remember(
+                room, Note(message.message_id, text, version, message.date, None, sender.id)
+            )
+            return
+        else:
+            return
+        self.store.remember(
+            room,
+            Note(
+                message.message_id,
+                request,
+                version,
+                message.date,
+                None if explicit else self.now(),
+                sender.id,
+            ),
+        )
+        if explicit and not edited:
+            if (not args and command == "update" and not request) or (
+                request.casefold() == "@" + self.username.casefold()
+            ):
+                raise UserError("Напишите, что обновить, или ответьте на нужное сообщение.")
+            await self.explicit(binding, message.message_id)
+
+    async def manage_project(self, room: Room, command: str, args: str) -> None:
+        try:
+            parts = shlex.split(args)
+        except ValueError:
+            raise UserError("Проверьте кавычки в команде.") from None
+        if command == "project_create":
+            if len(parts) != 3 or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", parts[0]):
+                raise UserError("/project_create <проект латиницей> <owner/repo> <ветка>")
+            slug, repository, branch = parts
+            if self.store.project(slug):
+                raise UserError("Проект с таким именем уже существует.")
+            await self.documents.head(
+                Project(slug, repository_name(repository), branch_name(branch), ())
+            )
+            self.store.create_project(slug, repository, branch)
+            await self.tell(room, f"Проект {slug} создан. Добавьте файлы через /project_file_add.")
+            return
+        if len(parts) != 2:
+            raise UserError(f"/{command} <проект> <путь к .md>")
+        slug, path = parts
+        project = self.store.project(slug)
+        if project is None:
+            raise UserError("Проект с таким именем не найден.")
+        path = validate_path(path)
+        adding = command == "project_file_add"
+        if adding:
+            await self.documents.read(project, await self.documents.head(project), [path])
+        self.store.set_file(slug, path, adding)
+        action = "разрешён для правки" if adding else "удалён из списка разрешённых"
+        await self.tell(room, f"{path} {action} в проекте {slug}.")
+
+    async def manage_binding(self, room: Room, command: str, args: str) -> None:
+        if command == "unbind":
+            if args:
+                raise UserError("Используйте /unbind без параметров.")
+            outcome = self.store.unbind(room.chat_id)
+            await self.tell(room, "Чат отвязан." if outcome else "У чата нет привязки.")
+            return
+        if self.store.project(args) is None:
+            raise UserError("Используйте /bind <существующий проект>.")
+        if not self.store.bind(room.chat_id, args):
+            raise UserError("У чата уже есть проект. Снимите текущую привязку через /unbind.")
+        await self.tell(room, f"Чат привязан к проекту {args}.")
+
+    async def explicit(self, binding: Binding, message_id: int) -> None:
+        op_id = operation_id(binding.id, "explicit", message_id)
+        if self.store.operation(op_id):
+            return
+        op = await self.prepare(binding, op_id, "explicit", [message_id])
+        if op:
+            self.store.save(op)
+            await self.advance(op, binding)
+
+    async def review(self, room: Room) -> None:
+        now = self.now()
+        binding = self.store.binding(room)
+        notes = self.store.context(room, now)
+        triggers = [note for note in notes if note.queued_at is not None]
+        if binding and binding.project.paths and triggers:
+            fingerprint = ",".join(f"{note.message_id}:{note.version}" for note in triggers)
+            op_id = operation_id(binding.id, "proactive", room.thread_id, fingerprint)
+            try:
+                if self.store.operation(op_id) is None:
+                    op = await self.prepare(
+                        binding, op_id, "proactive", [note.message_id for note in triggers]
+                    )
+                    if op:
+                        self.store.save(op)
+            except UserError:
+                log.info("Proactive change did not pass validation")
+            except ServiceError:
+                if self.store.defer_review(room, now) < MAX_ATTEMPTS:
+                    return
+                log.warning("Proactive review failed after %s attempts", MAX_ATTEMPTS)
+        self.store.consume_batch(room, now)
+
+    async def prepare(
+        self,
+        binding: Binding,
+        op_id: str,
+        kind: Literal["explicit", "proactive"],
+        trigger_ids: list[int],
+        revisions: int = 0,
+    ) -> Operation | None:
+        room, project = binding.room, binding.project
+        if not project.paths:
+            if kind == "explicit":
+                await self.tell(room, "Добавьте разрешённые Markdown-файлы в настройки проекта.")
+            return None
+        notes = self.store.context(room, self.now(), through=max(trigger_ids))
+        by_id = {note.message_id: note for note in notes}
+        if kind == "explicit" and trigger_ids[0] not in by_id:
+            return None
+        request = by_id[trigger_ids[0]].text if kind == "explicit" else ""
+        decision = await self.editor.classify(kind, request, notes, trigger_ids, project.paths)
+        if decision.action != "change":
+            if kind == "explicit":
+                explanation = decision.explanation.strip() or "Уточните, что изменить в документах."
+                if decision.action == "clarify":
+                    explanation += "\nОтветьте через /update и добавьте уточнение."
+                await self.tell(room, explanation)
+            return None
+        if not decision.paths or not set(decision.paths).issubset(project.paths):
+            raise UserError("Правка выходит за список разрешённых файлов проекта.")
+        evidence = set(decision.source_ids)
+        if not evidence.issubset(by_id) or (
+            kind == "proactive" and not evidence.intersection(trigger_ids)
+        ):
+            raise UserError("В переписке не удалось подтвердить основание для правки.")
+        if kind == "explicit":
+            evidence.add(trigger_ids[0])
+        base = await self.documents.head(project)
+        originals = await self.documents.read(project, base, list(dict.fromkeys(decision.paths)))
+        if sum(len(text.encode()) for text in originals.values() if text) > MAX_EDIT_BYTES:
+            raise UserError(
+                "Запрос охватывает слишком много текста. Разделите его на несколько правок."
+            )
+        plan = await self.editor.edit(decision, request, notes, originals)
+        changes = apply_edits(plan, originals)
+        if not changes:
+            if kind == "explicit":
+                await self.tell(room, "Документы не изменились. " + plan.explanation.strip())
+            return None
+        now = self.now()
+        return Operation(
+            id=op_id,
+            chat_id=room.chat_id,
+            thread_id=room.thread_id,
+            binding_id=binding.id,
+            created_at=now,
+            kind=kind,
+            status="committing" if kind == "explicit" else "pending",
+            next_at=now,
+            base=base,
+            explanation=plan.explanation.strip() or decision.explanation.strip(),
+            paths=list(changes),
+            changes=changes,
+            hashes={path: sha256(value.encode()).hexdigest() for path, value in changes.items()},
+            sources={item: by_id[item].version for item in evidence},
+            trigger_ids=trigger_ids,
+            revisions=revisions,
+        )
+
+    async def proposal_command(self, binding: Binding, command: str, args: str) -> None:
+        op = self.store.operation(args)
+        if op is None or op.room != binding.room or op.binding_id != binding.id:
+            raise UserError("Операция с таким ID не найдена в этой теме.")
+        if command == "resend":
+            if op.status == "uncertain":
+                if not await self.reconcile_uncertain(op, binding.project):
+                    raise UserError(f"GitHub пока не подтвердил запись {op.id}.")
+                return
+            if op.status != "committed":
+                raise UserError("Этот коммит ещё не подтверждён.")
+            if len(op.sent) == len(op.paths) + 1:
+                op.sent = []
+                self.store.save(op)
+            await self.deliver(op, binding.project)
+            return
+        if op.status != "pending" or self.now() - op.created_at >= DAY:
+            raise UserError("Предложение уже закрыто или срок его действия истёк.")
+        if command == "reject":
+            self.close(op)
+            await self.tell(binding.room, f"Предложение {op.id} отклонено.")
+            return
+        if self.store.source_changed(op):
+            self.close(op)
+            raise UserError(
+                "Исходное сообщение изменилось или вышло из контекста. Используйте /update."
+            )
+        op.status = "committing"
+        op.attempts = 0
+        op.next_at = self.now()
+        self.store.save(op)
+        await self.advance(op, binding)
+
+    def close(self, op: Operation, *, uncertain: bool = False) -> None:
+        op.status = "uncertain" if uncertain else "closed"
+        op.next_at = None
+        op.changes = {}
+        self.store.save(op)
+
+    async def resume(self, op: Operation) -> None:
+        binding = self.store.binding(op.room)
+        if not binding or op.binding_id != binding.id:
+            self.close(op)
+            return
+        if not set(op.paths).issubset(binding.project.paths):
+            if op.status == "committed":
+                op.next_at = None
+                self.store.save(op)
+            else:
+                self.close(op)
+            await self.tell(op.room, "Список разрешённых файлов изменился. Используйте /update.")
+            return
+        if op.status == "committing":
+            await self.advance(op, binding)
+        elif op.status == "replan":
+            await self.replan(op, binding)
+        elif op.status == "committed":
+            await self.deliver(op, binding.project)
+        elif op.status == "pending":
+            await self.announce(op, binding.project)
+
+    async def announce(self, op: Operation, project: Project) -> None:
+        op.attempts += 1
+        op.next_at = self.now() + 30 if op.attempts < MAX_ATTEMPTS else None
+        self.store.save(op)
+        try:
+            originals = await self.documents.read(project, op.base, op.paths)
+            diff = "\n".join(
+                line
+                for path, content in op.changes.items()
+                for line in unified_diff(
+                    (originals[path] or "").splitlines(),
+                    content.splitlines(),
+                    fromfile=path if originals[path] is not None else "/dev/null",
+                    tofile=path,
+                    lineterm="",
+                )
+            )
+            summary = (
+                f"Предложение {op.id}\n{op.explanation[:350]}\n"
+                f"Сообщения с решением\n{transcript_sources(op.room, op)}\n"
+                f"/approve {op.id}\n/reject {op.id}"
+            )
+            await self.messenger.document(
+                op.room, f"{op.id}.diff", diff + "\n", "text/plain", caption=summary
+            )
+        except (ServiceError, UserError):
+            log.warning("Proposal delivery failed for %s", op.id)
+        else:
+            op.next_at = None
+            self.store.save(op)
+
+    async def advance(self, op: Operation, binding: Binding) -> None:
+        project = binding.project
+        if not set(op.paths).issubset(project.paths):
+            self.close(op)
+            await self.tell(op.room, "Список разрешённых файлов изменился. Используйте /update.")
+            return
+        if op.attempts:
+            try:
+                lookup = await self.documents.lookup(project, op.base, op.id)
+                if lookup.commit:
+                    contents = await self.documents.read(project, lookup.commit, op.paths)
+                    if contents != op.changes:
+                        await self.uncertain(op)
+                    else:
+                        await self.record_commit(op, project, lookup.commit)
+                    return
+            except (ServiceError, UserError):
+                await self.defer_recovery(op)
+                return
+            if lookup.base_reached and lookup.head != op.base:
+                await self.mark_conflict(op, binding)
+                return
+            if not lookup.base_reached or op.attempts >= MAX_ATTEMPTS:
+                await self.uncertain(op)
+                return
+
+        op.attempts += 1
+        op.next_at = self.now() + 10 * op.attempts
+        self.store.save(op)
+        try:
+            sha = await self.documents.commit(project, op.base, op.id, op.changes)
+        except Conflict:
+            # Resolve a possible success from an earlier attempt before rebuilding the edit.
+            op.next_at = self.now()
+            self.store.save(op)
+        except OutcomeUnknown:
+            return
+        except ServiceError as error:
+            self.close(op)
+            await self.tell(op.room, str(error))
+        else:
+            await self.record_commit(op, project, sha)
+
+    async def defer_recovery(self, op: Operation) -> None:
+        if op.attempts >= MAX_ATTEMPTS:
+            await self.uncertain(op)
+            return
+        op.attempts += 1
+        op.next_at = self.now() + 10 * op.attempts
+        self.store.save(op)
+
+    async def uncertain(self, op: Operation) -> None:
+        self.close(op, uncertain=True)
+        await self.tell(
+            op.room,
+            f"GitHub не подтвердил результат записи {op.id}. "
+            f"Команда /resend {op.id} проверит наличие коммита ещё раз.",
+        )
+
+    async def reconcile_uncertain(self, op: Operation, project: Project) -> bool:
+        if not set(op.paths).issubset(project.paths):
+            raise UserError("Список разрешённых файлов изменился.")
+        lookup = await self.documents.lookup(project, op.base, op.id)
+        if not lookup.commit:
+            return False
+        contents = await self.documents.read(project, lookup.commit, op.paths)
+        if any(
+            text is None or sha256(text.encode()).hexdigest() != op.hashes[path]
+            for path, text in contents.items()
+        ):
+            return False
+        await self.record_commit(op, project, lookup.commit)
+        return True
+
+    async def mark_conflict(self, op: Operation, binding: Binding) -> None:
+        if op.kind == "explicit" and op.revisions >= 1:
+            self.close(op)
+            await self.tell(op.room, "Ветка GitHub снова изменилась. Повторите /update.")
+            return
+        op.status = "replan"
+        op.next_at = self.now()
+        self.store.save(op)
+        await self.replan(op, binding)
+
+    async def replan(self, op: Operation, binding: Binding) -> None:
+        if self.store.source_changed(op):
+            self.close(op)
+            await self.tell(op.room, "Исходное сообщение изменилось. Используйте /update.")
+            return
+        replacement_id = op.id if op.kind == "explicit" else operation_id(op.id, "replan")
+        try:
+            replacement = self.store.operation(replacement_id) if replacement_id != op.id else None
+            if replacement is None:
+                replacement = await self.prepare(
+                    binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1
+                )
+            if replacement:
+                self.store.save(replacement)
+            if replacement is None or replacement_id != op.id:
+                self.close(op)
+            if op.kind == "proactive":
+                explanation = (
+                    "Предложение пересмотрено. Подтвердите обновлённую версию."
+                    if replacement
+                    else "Ветка изменилась. Предложение закрыто."
+                )
+                await self.tell(op.room, explanation)
+        except (UserError, ServiceError) as error:
+            self.close(op)
+            await self.tell(op.room, str(error))
+
+    async def record_commit(self, op: Operation, project: Project, sha: str) -> None:
+        op.status = "committed"
+        op.commit = sha
+        op.changes = {}
+        op.next_at = self.now()
+        self.store.save(op)
+        await self.deliver(op, project)
+
+    async def deliver(self, op: Operation, project: Project) -> None:
+        if not set(op.paths).issubset(project.paths):
+            raise UserError("Список разрешённых файлов изменился.")
+        assert op.commit is not None
+        # A manual /resend can retry delivery after an interruption with unknown Telegram outcome.
+        op.next_at = None
+        self.store.save(op)
+        commit_url = f"https://github.com/{project.repository}/commit/{op.commit}"
+        try:
+            if SUMMARY not in op.sent:
+                text = (
+                    f"Документы обновлены\n{op.explanation[:650]}\n{commit_url}\n"
+                    f"Повторить отправку файлов: /resend {op.id}"
+                )
+                await self.messenger.send(op.room, text)
+                op.sent.append(SUMMARY)
+                self.store.save(op)
+            pending_paths = [path for path in op.paths if path not in op.sent]
+            if not pending_paths:
+                return
+            contents = await self.documents.read(project, op.commit, pending_paths)
+            for path in pending_paths:
+                content = contents.get(path)
+                if content is None:
+                    raise ServiceError("GitHub: файл в сохранённом коммите не найден.")
+                await self.messenger.document(op.room, path, content, "text/markdown")
+                op.sent.append(path)
+                self.store.save(op)
+        except (ServiceError, UserError):
+            log.warning("Document delivery failed for operation %s", op.id)
+            await self.tell(
+                op.room,
+                f"Коммит записан, но отправка файлов прервалась. /resend {op.id}\n{commit_url}",
+            )
