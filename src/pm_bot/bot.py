@@ -460,13 +460,11 @@ class Bot:
             if op.status == "uncertain":
                 if not await self.reconcile_uncertain(op, binding.project):
                     raise UserError(f"GitHub пока не подтвердил запись {op.id}.")
-                return
-            if op.status != "committed":
+            elif op.status != "committed":
                 raise UserError("Этот коммит ещё не подтверждён.")
-            if len(op.sent) == len(op.paths) + 1:
-                op.sent = []
-                self.store.save(op)
-            await self.deliver(op, binding.project)
+            else:
+                await self.notify_commit(op, binding.project)
+            await self.send_files(op, binding.project)
             return
         if op.status != "pending" or self.now() - op.created_at >= DAY:
             raise UserError("Предложение уже закрыто или срок его действия истёк.")
@@ -518,7 +516,7 @@ class Bot:
         elif op.status == "replan":
             await self.replan(op, binding)
         elif op.status == "committed":
-            await self.deliver(op, binding.project)
+            await self.notify_commit(op, binding.project)
         elif op.status == "pending":
             await self.announce(op, binding.project)
 
@@ -678,7 +676,7 @@ class Bot:
         op.changes = {}
         op.next_at = self.now()
         self.store.save(op)
-        await self.deliver(op, project)
+        await self.notify_commit(op, project)
 
     async def publish_status(self, op: Operation, text: str) -> None:
         edited = False
@@ -692,29 +690,39 @@ class Bot:
         if not edited:
             await self.messenger.send(op.room, text)
 
-    async def deliver(self, op: Operation, project: Project) -> None:
+    async def notify_commit(self, op: Operation, project: Project) -> None:
         if not set(op.paths).issubset(project.paths):
             raise UserError("Список разрешённых файлов изменился.")
         assert op.commit is not None
-        # A manual /resend can retry delivery after an interruption with unknown Telegram outcome.
-        op.next_at = None
-        self.store.save(op)
+        if op.next_at is not None:
+            op.next_at = None
+            self.store.save(op)
+        if SUMMARY in op.sent:
+            return
+
         commit_url = f"https://github.com/{project.repository}/commit/{op.commit}"
+        instructions = f"Чтобы получить файлы, отправьте /resend {op.id}."
+        text = f"Документы обновлены\n{op.explanation[:650]}\n{commit_url}\n{instructions}"
         try:
-            if SUMMARY not in op.sent:
-                text = (
-                    f"Документы обновлены\n{op.explanation[:650]}\n{commit_url}\n"
-                    f"Повторить отправку файлов: /resend {op.id}"
-                )
-                if op.kind == "proactive":
-                    await self.publish_status(op, f"✅ {text}")
-                else:
-                    await self.messenger.send(op.room, text)
-                op.sent.append(SUMMARY)
-                self.store.save(op)
-            pending_paths = [path for path in op.paths if path not in op.sent]
-            if not pending_paths:
-                return
+            if op.kind == "proactive":
+                await self.publish_status(op, f"✅ {text}")
+            else:
+                await self.messenger.send(op.room, text)
+        except ServiceError:
+            log.warning("Commit notice failed for operation %s", op.id)
+            await self.tell(op.room, f"Коммит записан.\n{commit_url}\n{instructions}")
+        else:
+            op.sent.append(SUMMARY)
+            self.store.save(op)
+
+    async def send_files(self, op: Operation, project: Project) -> None:
+        assert op.commit is not None
+        pending_paths = [path for path in op.paths if path not in op.sent]
+        if not pending_paths:
+            op.sent = [part for part in op.sent if part == SUMMARY]
+            self.store.save(op)
+            pending_paths = op.paths
+        try:
             contents = await self.documents.read(project, op.commit, pending_paths)
             for path in pending_paths:
                 content = contents.get(path)
@@ -725,7 +733,8 @@ class Bot:
                 self.store.save(op)
         except (ServiceError, UserError):
             log.warning("Document delivery failed for operation %s", op.id)
+            commit_url = f"https://github.com/{project.repository}/commit/{op.commit}"
             await self.tell(
                 op.room,
-                f"Коммит записан, но отправка файлов прервалась. /resend {op.id}\n{commit_url}",
+                f"Отправка файлов прервалась. Повторите /resend {op.id}.\n{commit_url}",
             )

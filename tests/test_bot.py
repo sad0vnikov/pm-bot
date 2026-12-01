@@ -313,9 +313,14 @@ async def test_shared_repository_independent_chat_context_and_delivery(scenario:
     await s.say(GAMMA, "Подробность гаммы")
     update = await s.say(ALPHA, "/update Зафиксируй срок")
     await s.bot.handle(update)
-    assert len(s.github.commits) == 1
+    [(repository, op_id, sha)] = s.github.commits
+    assert repository == "org/alpha"
     assert s.telegram.messages[-1][1].startswith("Документы обновлены")
+    assert f"https://github.com/org/alpha/commit/{sha}" in s.telegram.messages[-1][1]
+    assert f"/resend {op_id}" in s.telegram.messages[-1][1]
     assert not s.telegram.captions
+    assert not s.telegram.documents
+    await s.say(ALPHA, f"/resend {op_id}")
     assert {room for room, _, _, _ in s.telegram.documents} == {ALPHA}
     assert {path for _, path, _, _ in s.telegram.documents} == {REQUIREMENTS, CHECKLIST}
     assert "Чужая тема" not in s.editor.calls[-1][2]
@@ -433,8 +438,14 @@ async def test_proposal_buttons_update_the_original_diff(scenario: Scenario) -> 
     caption = s.telegram.captions[ALPHA, proposal_message]
     assert "Документы обновлены" in caption
     assert "https://github.com/org/alpha/commit/commit-1" in caption
+    assert f"/resend {proposal}" in caption
     assert (ALPHA, proposal_message) not in s.telegram.keyboards
     assert len(s.telegram.messages) == message_count
+    assert [path for _, path, _, _ in s.telegram.documents] == [
+        f"{rejected}.diff",
+        f"{proposal}.diff",
+    ]
+    await s.say(ALPHA, f"/resend {proposal}")
     assert [path for _, path, _, _ in s.telegram.documents[-2:]] == [CHECKLIST, REQUIREMENTS]
     assert await s.click(ALPHA, proposal_message, buttons[0][1])
     assert len(s.github.commits) == 1
@@ -452,6 +463,7 @@ async def test_button_approval_updates_caption_after_commit_recovery(scenario: S
     assert proposal == await s.due()
     assert "Документы обновлены" in s.telegram.captions[ALPHA, message_id]
     assert len(s.github.commits) == 1
+    assert [path for _, path, _, _ in s.telegram.documents] == [f"{proposal}.diff"]
 
 
 async def test_approval_preserves_commit_link_if_the_diff_cannot_be_edited(
@@ -464,7 +476,7 @@ async def test_approval_preserves_commit_link_if_the_diff_cannot_be_edited(
 
     await s.say(ALPHA, f"/approve {proposal}")
     assert "https://github.com/org/alpha/commit/commit-1" in s.telegram.messages[-1][1]
-    assert [path for _, path, _, _ in s.telegram.documents[-2:]] == [CHECKLIST, REQUIREMENTS]
+    assert [path for _, path, _, _ in s.telegram.documents] == [f"{proposal}.diff"]
 
 
 async def test_unbind_discards_context_and_pending_operations(scenario: Scenario) -> None:
@@ -524,18 +536,50 @@ async def test_recovers_github_timeout_and_resends_from_original_commit(scenario
     s = scenario
     await s.setup_chats()
     s.github.timeout_after_commit = True
-    s.telegram.fail_file = REQUIREMENTS
     await s.say(ALPHA, "/update Зафиксируй срок")
     assert len(s.github.commits) == 1
     assert not s.telegram.documents
     s.time += 10
     op_id = await s.due()
-    assert [path for _, path, _, _ in s.telegram.documents] == [CHECKLIST]
-    assert "/resend" in s.telegram.messages[-1][1]
+    assert op_id is not None
+    assert not s.telegram.documents
+    assert f"/resend {op_id}" in s.telegram.messages[-1][1]
     s.github.heads["org/alpha"] = "base"
-    s.telegram.fail_file = None
     await s.say(BETA, f"/resend {op_id}")
-    assert len(s.telegram.documents) == 1
+    assert not s.telegram.documents
+    s.telegram.fail_file = REQUIREMENTS
+    await s.say(ALPHA, f"/resend {op_id}")
+    assert [path for _, path, _, _ in s.telegram.documents] == [CHECKLIST]
+
+    op = s.store.operation(op_id)
+    assert op is not None
+    op.next_at = s.time
+    s.store.save(op)
+    s.telegram.fail_file = None
+    assert await s.due() == op_id
+    assert [path for _, path, _, _ in s.telegram.documents] == [CHECKLIST]
+
+    message_count = len(s.telegram.messages)
+    await s.say(ALPHA, f"/resend {op_id}")
+    assert [path for _, path, _, _ in s.telegram.documents] == [CHECKLIST, REQUIREMENTS]
+    await s.say(ALPHA, f"/resend {op_id}")
+    assert [path for _, path, _, _ in s.telegram.documents[-2:]] == [CHECKLIST, REQUIREMENTS]
+    assert len(s.telegram.documents) == 4
+    assert len(s.telegram.messages) == message_count
+    assert len(s.github.commits) == 1
+
+
+async def test_resend_recovers_an_uncertain_commit_and_sends_files(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    s.github.timeout_after_commit = True
+    await s.say(ALPHA, "/update Зафиксируй срок")
+    [(_, op_id, _)] = s.github.commits
+    op = s.store.operation(op_id)
+    assert op is not None
+    await s.bot.uncertain(op)
+    assert not s.telegram.documents
+
     await s.say(ALPHA, f"/resend {op_id}")
     assert [path for _, path, _, _ in s.telegram.documents] == [CHECKLIST, REQUIREMENTS]
     assert len(s.github.commits) == 1
@@ -584,4 +628,4 @@ async def test_worker_handles_durable_update_and_acks_without_duplicate_commit(
         with suppress(asyncio.CancelledError):
             await task
     assert len(s.github.commits) == 1
-    assert len(s.telegram.documents) == 2
+    assert not s.telegram.documents
