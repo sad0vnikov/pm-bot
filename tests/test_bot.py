@@ -26,6 +26,7 @@ ALPHA = Room(-100123450001, 12)
 BETA = Room(-100123450002)
 GAMMA = Room(-100123450003)
 PRIVATE = Room(42)
+BOT_ID = 1234
 REQUIREMENTS = "docs/requirements.md"
 CHECKLIST = "docs/checklist.md"
 
@@ -35,9 +36,23 @@ class FakeTelegram:
     messages: list[tuple[Room, str]] = field(default_factory=list)
     documents: list[tuple[Room, str, str, str | None]] = field(default_factory=list)
     fail_file: str | None = None
+    last_document_id: int = 100_000
+    keyboards: dict[tuple[Room, int], tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    captions: dict[tuple[Room, int], str] = field(default_factory=dict)
+    callback_answers: list[tuple[str, str]] = field(default_factory=list)
+    fail_caption: bool = False
 
     async def send(self, room: Room, text: str) -> None:
         self.messages.append((room, text))
+
+    async def answer_callback(self, callback_id: str, text: str = "") -> None:
+        self.callback_answers.append((callback_id, text))
+
+    async def edit_caption(self, room: Room, message_id: int, caption: str) -> None:
+        if self.fail_caption:
+            raise ServiceError("caption unavailable")
+        self.captions[room, message_id] = caption
+        self.keyboards.pop((room, message_id), None)
 
     async def document(
         self,
@@ -47,10 +62,15 @@ class FakeTelegram:
         mime: Literal["text/markdown", "text/plain"],
         *,
         caption: str | None = None,
-    ) -> None:
+        buttons: tuple[tuple[str, str], ...] = (),
+    ) -> int:
         if path == self.fail_file:
             raise ServiceError("delivery error")
         self.documents.append((room, path, content, caption))
+        self.last_document_id += 1
+        if buttons:
+            self.keyboards[room, self.last_document_id] = buttons
+        return self.last_document_id
 
 
 class FakeGitHub:
@@ -162,6 +182,7 @@ class Scenario:
             self.github,
             self.editor,
             username="docsbot",
+            telegram_id=BOT_ID,
             project_operator_id=42,
             bind_admin_username="lead_pm",
             clock=lambda: self.time,
@@ -175,7 +196,7 @@ class Scenario:
         username: str | None = "member",
         user_id: int = 72,
         edited: int | None = None,
-        reply: str | None = None,
+        reply: str | dict[str, object] | None = None,
         anonymous: bool = False,
     ) -> Update:
         self.update_number += 1
@@ -189,8 +210,10 @@ class Scenario:
             "is_topic_message": bool(room.thread_id),
             "message_thread_id": room.thread_id or None,
         }
-        if reply is not None:
+        if isinstance(reply, str):
             message["reply_to_message"] = {"text": reply, "message_id": 1}
+        elif reply is not None:
+            message["reply_to_message"] = reply
         if anonymous:
             message["sender_chat"] = chat
         return Update.model_validate(
@@ -204,6 +227,33 @@ class Scenario:
         update = self.update(room, text, **kwargs)  # type: ignore[arg-type]
         await self.bot.handle(update)
         return update
+
+    async def click(self, room: Room, message_id: int, data: str) -> str:
+        self.update_number += 1
+        callback_id = f"callback-{self.update_number}"
+        await self.bot.handle(
+            Update.model_validate(
+                {
+                    "update_id": self.update_number,
+                    "callback_query": {
+                        "id": callback_id,
+                        "from": {"id": 72},
+                        "data": data,
+                        "message": {
+                            "message_id": message_id,
+                            "date": self.time,
+                            "chat": {"id": room.chat_id, "type": "supergroup"},
+                            "from": {"id": BOT_ID, "is_bot": True},
+                            "is_topic_message": bool(room.thread_id),
+                            "message_thread_id": room.thread_id or None,
+                        },
+                    },
+                }
+            )
+        )
+        answered_id, text = self.telegram.callback_answers[-1]
+        assert answered_id == callback_id
+        return text
 
     async def setup_chats(self) -> None:
         for name in ("alpha", "gamma"):
@@ -264,6 +314,8 @@ async def test_shared_repository_independent_chat_context_and_delivery(scenario:
     update = await s.say(ALPHA, "/update Зафиксируй срок")
     await s.bot.handle(update)
     assert len(s.github.commits) == 1
+    assert s.telegram.messages[-1][1].startswith("Документы обновлены")
+    assert not s.telegram.captions
     assert {room for room, _, _, _ in s.telegram.documents} == {ALPHA}
     assert {path for _, path, _, _ in s.telegram.documents} == {REQUIREMENTS, CHECKLIST}
     assert "Чужая тема" not in s.editor.calls[-1][2]
@@ -308,9 +360,111 @@ async def test_proactive_approval_rejection_and_chat_scope(scenario: Scenario) -
     proposal = await s.decision()
     await s.say(BETA, f"/approve {proposal}")
     assert not s.github.commits
+    message_count = len(s.telegram.messages)
     await s.say(ALPHA, f"/approve {proposal}")
+    assert len(s.telegram.messages) == message_count
     await s.say(ALPHA, f"/approve {proposal}")
     assert len(s.github.commits) == 1
+
+
+async def test_approval_reply_uses_the_replied_proposal_in_the_same_topic(
+    scenario: Scenario,
+) -> None:
+    s = scenario
+    await s.setup_chats()
+    await s.decision()
+    proposal = await s.decision()
+    reply = {"message_id": s.telegram.last_document_id}
+
+    await s.say(ALPHA, "/approve")
+    assert "Ответьте /approve" in s.telegram.messages[-1][1]
+    await s.say(Room(ALPHA.chat_id, 99), "/approve", reply=reply)
+    await s.say(BETA, "/approve", reply=reply)
+    assert not s.github.commits
+
+    message_count = len(s.telegram.messages)
+    await s.say(ALPHA, "/approve@docsbot", reply=reply)
+    assert len(s.telegram.messages) == message_count
+    assert "Документы обновлены" in s.telegram.captions[ALPHA, reply["message_id"]]
+    await s.say(ALPHA, "/approve", reply=reply)
+    assert [operation for _, operation, _ in s.github.commits] == [proposal]
+
+
+async def test_approval_reply_accepts_old_proposals_only_from_the_bot(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    proposal = await s.decision()
+    reply = {
+        "message_id": 456,
+        "caption": f"Предложение {proposal}\n/approve {proposal}",
+        "document": {"file_name": f"{proposal}.diff"},
+    }
+
+    await s.say(ALPHA, "/approve", reply={**reply, "from": {"id": 72}})
+    await s.say(ALPHA, "/approve", reply={**reply, "from": {"id": 999, "is_bot": True}})
+    assert not s.github.commits
+
+    await s.say(ALPHA, "/approve", reply={**reply, "from": {"id": BOT_ID, "is_bot": True}})
+    assert [operation for _, operation, _ in s.github.commits] == [proposal]
+    assert "Документы обновлены" in s.telegram.captions[ALPHA, 456]
+
+
+async def test_proposal_buttons_update_the_original_diff(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    rejected = await s.decision()
+    rejected_message = s.telegram.last_document_id
+    proposal = await s.decision()
+    proposal_message = s.telegram.last_document_id
+    buttons = s.telegram.keyboards[ALPHA, proposal_message]
+    assert buttons == (("✅", f"approve:{proposal}"), ("❌", f"reject:{proposal}"))
+    message_count = len(s.telegram.messages)
+
+    assert await s.click(ALPHA, rejected_message, f"approve:{proposal}")
+    assert await s.click(Room(ALPHA.chat_id, 99), proposal_message, f"approve:{proposal}")
+    assert await s.click(ALPHA, rejected_message, f"reject:{rejected}") == ""
+    assert "отклонено" in s.telegram.captions[ALPHA, rejected_message]
+    assert (ALPHA, rejected_message) not in s.telegram.keyboards
+    assert await s.click(ALPHA, rejected_message, f"approve:{rejected}")
+    assert not s.github.commits
+
+    assert await s.click(ALPHA, proposal_message, buttons[0][1]) == ""
+    assert [operation for _, operation, _ in s.github.commits] == [proposal]
+    caption = s.telegram.captions[ALPHA, proposal_message]
+    assert "Документы обновлены" in caption
+    assert "https://github.com/org/alpha/commit/commit-1" in caption
+    assert (ALPHA, proposal_message) not in s.telegram.keyboards
+    assert len(s.telegram.messages) == message_count
+    assert [path for _, path, _, _ in s.telegram.documents[-2:]] == [CHECKLIST, REQUIREMENTS]
+    assert await s.click(ALPHA, proposal_message, buttons[0][1])
+    assert len(s.github.commits) == 1
+
+
+async def test_button_approval_updates_caption_after_commit_recovery(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    proposal = await s.decision()
+    message_id = s.telegram.last_document_id
+    s.github.timeout_after_commit = True
+    assert await s.click(ALPHA, message_id, f"approve:{proposal}") == ""
+    assert (ALPHA, message_id) not in s.telegram.captions
+    s.time += 10
+    assert proposal == await s.due()
+    assert "Документы обновлены" in s.telegram.captions[ALPHA, message_id]
+    assert len(s.github.commits) == 1
+
+
+async def test_approval_preserves_commit_link_if_the_diff_cannot_be_edited(
+    scenario: Scenario,
+) -> None:
+    s = scenario
+    await s.setup_chats()
+    proposal = await s.decision()
+    s.telegram.fail_caption = True
+
+    await s.say(ALPHA, f"/approve {proposal}")
+    assert "https://github.com/org/alpha/commit/commit-1" in s.telegram.messages[-1][1]
+    assert [path for _, path, _, _ in s.telegram.documents[-2:]] == [CHECKLIST, REQUIREMENTS]
 
 
 async def test_unbind_discards_context_and_pending_operations(scenario: Scenario) -> None:
@@ -352,9 +506,12 @@ async def test_proactive_conflict_requires_fresh_approval(scenario: Scenario) ->
     s = scenario
     await s.setup_chats()
     first = await s.decision()
+    original_message = s.telegram.last_document_id
     s.github.conflict_once = True
     await s.say(ALPHA, f"/approve {first}")
     assert first == await s.due()
+    assert "Предложение пересмотрено" in s.telegram.captions[ALPHA, original_message]
+    assert (ALPHA, original_message) not in s.telegram.keyboards
     second = await s.due()
     assert first != second
     await s.say(ALPHA, f"/approve {first}")

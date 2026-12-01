@@ -27,7 +27,7 @@ from pm_bot.domain import (
     validate_path,
 )
 from pm_bot.github import CommitLookup, branch_name, repository_name
-from pm_bot.telegram import Message, Update
+from pm_bot.telegram import CallbackQuery, Message, RepliedMessage, Update
 
 log = logging.getLogger(__name__)
 ADMIN_COMMANDS = {"project_create", "project_file_add", "project_file_remove"}
@@ -39,6 +39,10 @@ SUMMARY = "@summary"
 class Messenger(Protocol):
     async def send(self, room: Room, text: str) -> None: ...
 
+    async def answer_callback(self, callback_id: str, text: str = "") -> None: ...
+
+    async def edit_caption(self, room: Room, message_id: int, caption: str) -> None: ...
+
     async def document(
         self,
         room: Room,
@@ -47,7 +51,8 @@ class Messenger(Protocol):
         mime: Literal["text/markdown", "text/plain"],
         *,
         caption: str | None = None,
-    ) -> None: ...
+        buttons: tuple[tuple[str, str], ...] = (),
+    ) -> int: ...
 
 
 class Documents(Protocol):
@@ -116,6 +121,7 @@ class Bot:
         editor: Editor,
         *,
         username: str,
+        telegram_id: int,
         project_operator_id: int,
         bind_admin_username: str,
         clock: Callable[[], int] = lambda: int(time.time()),
@@ -125,6 +131,7 @@ class Bot:
         self.documents = documents
         self.editor = editor
         self.username = username
+        self.telegram_id = telegram_id
         self.project_operator_id = project_operator_id
         self.bind_admin_username = bind_admin_username
         self.now = clock
@@ -136,6 +143,9 @@ class Bot:
             log.warning("Telegram text delivery failed")
 
     async def handle(self, update: Update) -> None:
+        if update.callback_query is not None:
+            await self.handle_callback(update.callback_query)
+            return
         message = update.message or update.edited_message
         if message is None or not message.text or not message.human:
             return
@@ -148,6 +158,41 @@ class Bot:
             await self._route(message, update.update_id, edited=edited)
         except (UserError, ServiceError) as error:
             await self.tell(message.room, str(error))
+
+    async def answer_callback(self, callback_id: str, text: str = "") -> None:
+        try:
+            await self.messenger.answer_callback(callback_id, text)
+        except ServiceError:
+            log.warning("Telegram callback answer failed")
+
+    async def handle_callback(self, callback: CallbackQuery) -> None:
+        message = callback.message
+        command, _, proposal_id = (callback.data or "").partition(":")
+        if (
+            command not in {"approve", "reject"}
+            or callback.sender.is_bot
+            or message is None
+            or message.date == 0
+            or message.chat.type not in {"group", "supergroup"}
+            or not proposal_id
+            or self.proposal_id_from_message(message.room, message) != proposal_id
+        ):
+            await self.answer_callback(callback.id, "Кнопка больше недоступна.")
+            return
+        binding = self.store.binding(message.room)
+        if binding is None:
+            await self.answer_callback(callback.id, "Этот чат больше не привязан к проекту.")
+            return
+        try:
+            await self.proposal_command(
+                binding,
+                command,
+                proposal_id,
+                message_id=message.message_id,
+                callback_id=callback.id,
+            )
+        except (UserError, ServiceError) as error:
+            await self.answer_callback(callback.id, str(error))
 
     async def _route(self, message: Message, version: int, *, edited: bool) -> None:
         sender = message.sender
@@ -182,7 +227,9 @@ class Bot:
             await self.tell(
                 room,
                 "Используйте /update <правка> или ответьте на сообщение командой /update. "
-                "Предложения принимаются через /approve <id> и отклоняются через /reject <id>.",
+                "Нажмите ✅, чтобы принять предложение, или ❌, чтобы отклонить. "
+                "Также можно ответить /approve на сообщение с .diff "
+                "или отправить /approve <id> либо /reject <id>.",
             )
             return
         binding = self.store.binding(room)
@@ -191,7 +238,16 @@ class Bot:
                 raise UserError("Этот чат ещё не привязан к проекту.")
             return
         if command in PROPOSAL_COMMANDS and not edited:
-            await self.proposal_command(binding, command, args)
+            reply = message.reply_to_message
+            replied_proposal = self.proposal_id_from_message(room, reply)
+            if command == "approve" and not args:
+                if replied_proposal is None:
+                    raise UserError(
+                        "Ответьте /approve на сообщение бота с .diff или отправьте /approve <id>."
+                    )
+                args = replied_proposal
+            message_id = reply.message_id if reply and replied_proposal == args else None
+            await self.proposal_command(binding, command, args, message_id=message_id)
             return
 
         explicit = command == "update" or (command is None and message.addresses(self.username))
@@ -368,7 +424,35 @@ class Bot:
             revisions=revisions,
         )
 
-    async def proposal_command(self, binding: Binding, command: str, args: str) -> None:
+    def proposal_id_from_message(self, room: Room, message: RepliedMessage | None) -> str | None:
+        if message is None or message.message_id <= 0:
+            return None
+        proposal_id = self.store.proposal_id_for_message(room, message.message_id)
+        if proposal_id is not None:
+            return proposal_id
+
+        # Older announcements have no stored Telegram message ID.
+        if (
+            message.sender is None
+            or message.sender.id != self.telegram_id
+            or message.document is None
+        ):
+            return None
+        headline = (message.caption or "").partition("\n")[0]
+        match = re.fullmatch(r"Предложение ([0-9a-f]{32})", headline)
+        if match and message.document.file_name == f"{match[1]}.diff":
+            return match[1]
+        return None
+
+    async def proposal_command(
+        self,
+        binding: Binding,
+        command: str,
+        args: str,
+        *,
+        message_id: int | None = None,
+        callback_id: str | None = None,
+    ) -> None:
         op = self.store.operation(args)
         if op is None or op.room != binding.room or op.binding_id != binding.id:
             raise UserError("Операция с таким ID не найдена в этой теме.")
@@ -386,9 +470,16 @@ class Bot:
             return
         if op.status != "pending" or self.now() - op.created_at >= DAY:
             raise UserError("Предложение уже закрыто или срок его действия истёк.")
+        if message_id is not None:
+            self.store.link_proposal_message(op, message_id)
         if command == "reject":
             self.close(op)
-            await self.tell(binding.room, f"Предложение {op.id} отклонено.")
+            if callback_id is not None:
+                await self.answer_callback(callback_id)
+            try:
+                await self.publish_status(op, f"❌ Предложение {op.id} отклонено.")
+            except ServiceError:
+                log.warning("Rejection notice failed for operation %s", op.id)
             return
         if self.store.source_changed(op):
             self.close(op)
@@ -399,6 +490,8 @@ class Bot:
         op.attempts = 0
         op.next_at = self.now()
         self.store.save(op)
+        if callback_id is not None:
+            await self.answer_callback(callback_id)
         await self.advance(op, binding)
 
     def close(self, op: Operation, *, uncertain: bool = False) -> None:
@@ -449,14 +542,22 @@ class Bot:
             summary = (
                 f"Предложение {op.id}\n{op.explanation[:350]}\n"
                 f"Сообщения с решением\n{transcript_sources(op.room, op)}\n"
-                f"/approve {op.id}\n/reject {op.id}"
+                "Нажмите ✅, чтобы принять предложение, или ❌, чтобы отклонить.\n"
+                "Для подтверждения можно также ответить /approve."
             )
-            await self.messenger.document(
-                op.room, f"{op.id}.diff", diff + "\n", "text/plain", caption=summary
+            message_id = await self.messenger.document(
+                op.room,
+                f"{op.id}.diff",
+                diff + "\n",
+                "text/plain",
+                caption=summary,
+                buttons=(("✅", f"approve:{op.id}"), ("❌", f"reject:{op.id}")),
             )
         except (ServiceError, UserError):
             log.warning("Proposal delivery failed for %s", op.id)
         else:
+            if message_id > 0:
+                self.store.link_proposal_message(op, message_id)
             op.next_at = None
             self.store.save(op)
 
@@ -566,7 +667,7 @@ class Bot:
                     if replacement
                     else "Ветка изменилась. Предложение закрыто."
                 )
-                await self.tell(op.room, explanation)
+                await self.publish_status(op, explanation)
         except (UserError, ServiceError) as error:
             self.close(op)
             await self.tell(op.room, str(error))
@@ -578,6 +679,18 @@ class Bot:
         op.next_at = self.now()
         self.store.save(op)
         await self.deliver(op, project)
+
+    async def publish_status(self, op: Operation, text: str) -> None:
+        edited = False
+        for message_id in self.store.proposal_message_ids(op):
+            try:
+                await self.messenger.edit_caption(op.room, message_id, text)
+            except ServiceError:
+                log.warning("Proposal message update failed for operation %s", op.id)
+            else:
+                edited = True
+        if not edited:
+            await self.messenger.send(op.room, text)
 
     async def deliver(self, op: Operation, project: Project) -> None:
         if not set(op.paths).issubset(project.paths):
@@ -593,7 +706,10 @@ class Bot:
                     f"Документы обновлены\n{op.explanation[:650]}\n{commit_url}\n"
                     f"Повторить отправку файлов: /resend {op.id}"
                 )
-                await self.messenger.send(op.room, text)
+                if op.kind == "proactive":
+                    await self.publish_status(op, f"✅ {text}")
+                else:
+                    await self.messenger.send(op.room, text)
                 op.sent.append(SUMMARY)
                 self.store.save(op)
             pending_paths = [path for path in op.paths if path not in op.sent]

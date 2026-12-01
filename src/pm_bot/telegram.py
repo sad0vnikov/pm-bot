@@ -1,3 +1,4 @@
+import json
 from pathlib import PurePosixPath
 from typing import Any, Literal, cast
 
@@ -25,21 +26,24 @@ class Entity(BaseModel):
     length: int
 
 
+class RepliedDocument(BaseModel):
+    file_name: str | None = None
+
+
 class RepliedMessage(BaseModel):
     message_id: int
     text: str | None = None
     caption: str | None = None
+    sender: Sender | None = Field(default=None, alias="from")
+    document: RepliedDocument | None = None
 
 
-class Message(BaseModel):
-    message_id: int
+class Message(RepliedMessage):
     date: int
     chat: Chat
-    sender: Sender | None = Field(default=None, alias="from")
     sender_chat: Chat | None = None
     message_thread_id: int | None = None
     is_topic_message: bool = False
-    text: str | None = None
     entities: list[Entity] = Field(default_factory=list)
     reply_to_message: RepliedMessage | None = None
 
@@ -65,16 +69,31 @@ class Message(BaseModel):
         )
 
 
+class CallbackQuery(BaseModel):
+    id: str
+    sender: Sender = Field(alias="from")
+    data: str | None = None
+    message: Message | None = None
+
+
 class Update(BaseModel):
     update_id: int
     message: Message | None = None
     edited_message: Message | None = None
+    callback_query: CallbackQuery | None = None
 
 
 class TelegramError(ServiceError):
-    def __init__(self, detail: str, *, retry_after: int | None = None) -> None:
+    def __init__(
+        self,
+        detail: str,
+        *,
+        retry_after: int | None = None,
+        message_unchanged: bool = False,
+    ) -> None:
         super().__init__(detail)
         self.retry_after = retry_after
+        self.message_unchanged = message_unchanged
 
 
 class TelegramAPI:
@@ -93,15 +112,22 @@ class TelegramAPI:
             raise TelegramError(
                 f"Telegram {method}: HTTP {response.status_code}",
                 retry_after=after if isinstance(after, int) else None,
+                message_unchanged=response.status_code == 400
+                and str(data.get("description", "")).startswith(
+                    "Bad Request: message is not modified"
+                ),
             )
         return data["result"]
 
-    async def username(self) -> str:
+    async def identity(self) -> tuple[int, str]:
         result = await self.call("getMe")
-        return str(result["username"])
+        return int(result["id"]), str(result["username"])
 
     async def poll(self, offset: int | None) -> list[dict[str, Any]]:
-        request: dict[str, Any] = {"timeout": 25, "allowed_updates": ["message", "edited_message"]}
+        request: dict[str, Any] = {
+            "timeout": 25,
+            "allowed_updates": ["message", "edited_message", "callback_query"],
+        }
         if offset is not None:
             request["offset"] = offset
         return cast(list[dict[str, Any]], await self.call("getUpdates", json=request, timeout=35))
@@ -123,6 +149,26 @@ class TelegramAPI:
             },
         )
 
+    async def answer_callback(self, callback_id: str, text: str = "") -> None:
+        await self.call(
+            "answerCallbackQuery", json={"callback_query_id": callback_id, "text": text[:200]}
+        )
+
+    async def edit_caption(self, room: Room, message_id: int, caption: str) -> None:
+        try:
+            await self.call(
+                "editMessageCaption",
+                json={
+                    "chat_id": room.chat_id,
+                    "message_id": message_id,
+                    "caption": caption[:1020],
+                    "reply_markup": {"inline_keyboard": []},
+                },
+            )
+        except TelegramError as error:
+            if not error.message_unchanged:
+                raise
+
     async def document(
         self,
         room: Room,
@@ -131,12 +177,23 @@ class TelegramAPI:
         mime: Literal["text/markdown", "text/plain"],
         *,
         caption: str | None = None,
-    ) -> None:
-        await self.call(
+        buttons: tuple[tuple[str, str], ...] = (),
+    ) -> int:
+        data: dict[str, str | int] = {
+            **self.destination(room),
+            "caption": (caption if caption is not None else path)[:1020],
+        }
+        if buttons:
+            data["reply_markup"] = json.dumps(
+                {
+                    "inline_keyboard": [
+                        [{"text": text, "callback_data": value} for text, value in buttons]
+                    ]
+                }
+            )
+        result = await self.call(
             "sendDocument",
-            data={
-                **self.destination(room),
-                "caption": (caption if caption is not None else path)[:1020],
-            },
+            data=data,
             files={"document": (PurePosixPath(path).name, content.encode(), mime)},
         )
+        return int(result["message_id"])

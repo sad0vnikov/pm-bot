@@ -87,12 +87,14 @@ async def run(settings: Settings, key: bytes) -> None:
             ) as openai,
         ):
             telegram = TelegramAPI(web, settings.telegram_bot_token.get_secret_value())
+            telegram_id, username = await telegram.identity()
             bot = Bot(
                 store,
                 telegram,
                 GitHub(web, settings.github_app_id, key),
                 OpenAIEditor(openai, settings.openai_model),
-                username=await telegram.username(),
+                username=username,
+                telegram_id=telegram_id,
                 project_operator_id=settings.project_operator_id,
                 bind_admin_username=settings.bind_admin_username,
             )

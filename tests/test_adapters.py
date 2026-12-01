@@ -154,12 +154,14 @@ async def test_telegram_polling_and_files_use_right_topic() -> None:
         method = request.url.path.rsplit("/", 1)[-1]
         calls.append(method)
         if method == "getMe":
-            return httpx.Response(200, json={"ok": True, "result": {"username": "docsbot"}})
+            return httpx.Response(
+                200, json={"ok": True, "result": {"id": 42, "username": "docsbot"}}
+            )
         if method == "getUpdates":
             assert json.loads(request.content) == {
                 "offset": 32,
                 "timeout": 25,
-                "allowed_updates": ["message", "edited_message"],
+                "allowed_updates": ["message", "edited_message", "callback_query"],
             }
             return httpx.Response(200, json={"ok": True, "result": [{"update_id": 32}]})
         if method == "sendMessage":
@@ -171,17 +173,49 @@ async def test_telegram_polling_and_files_use_right_topic() -> None:
             assert b'name="message_thread_id"\r\n\r\n99' in request_body
             assert b'filename="requirements.md"' in request_body
             assert "Обновлённый документ".encode() in request_body
+            markup = request_body.split(b'name="reply_markup"\r\n\r\n', 1)[1].split(b"\r\n", 1)[0]
+            assert json.loads(markup) == {
+                "inline_keyboard": [[{"text": "✅", "callback_data": "approve:operation"}]]
+            }
+        if method == "answerCallbackQuery":
+            assert json.loads(request.content) == {"callback_query_id": "cb-1", "text": ""}
+        if method == "editMessageCaption":
+            assert json.loads(request.content) == {
+                "chat_id": -10012345,
+                "message_id": 4,
+                "caption": "✅ Документы обновлены",
+                "reply_markup": {"inline_keyboard": []},
+            }
+            return httpx.Response(
+                400,
+                json={"ok": False, "description": "Bad Request: message is not modified"},
+            )
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 4}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         telegram = TelegramAPI(client, "test-telegram-token")
-        assert await telegram.username() == "docsbot"
+        assert await telegram.identity() == (42, "docsbot")
         assert await telegram.poll(32) == [{"update_id": 32}]
         await telegram.send(Room(-10012345), "ok")
-        await telegram.document(
-            Room(-10012345, 99), "docs/requirements.md", "Обновлённый документ", "text/markdown"
+        room = Room(-10012345, 99)
+        message_id = await telegram.document(
+            room,
+            "docs/requirements.md",
+            "Обновлённый документ",
+            "text/markdown",
+            buttons=(("✅", "approve:operation"),),
         )
-    assert calls == ["getMe", "getUpdates", "sendMessage", "sendDocument"]
+        assert message_id == 4
+        await telegram.answer_callback("cb-1")
+        await telegram.edit_caption(room, message_id, "✅ Документы обновлены")
+    assert calls == [
+        "getMe",
+        "getUpdates",
+        "sendMessage",
+        "sendDocument",
+        "answerCallbackQuery",
+        "editMessageCaption",
+    ]
 
 
 async def test_openai_responses_use_typed_output_and_only_needed_input() -> None:

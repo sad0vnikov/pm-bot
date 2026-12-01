@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS operations (
     created_at INTEGER NOT NULL, status TEXT NOT NULL, next_at INTEGER, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS operations_due ON operations(next_at) WHERE next_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS proposal_messages (
+    chat INTEGER NOT NULL, thread INTEGER NOT NULL, message_id INTEGER NOT NULL,
+    operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    PRIMARY KEY (chat, thread, message_id)
+);
+CREATE INDEX IF NOT EXISTS proposal_messages_operation ON proposal_messages(operation_id);
 """
 
 
@@ -260,6 +266,31 @@ class Store:
     def operation(self, op_id: str) -> Operation | None:
         row = self.db.execute("SELECT payload FROM operations WHERE id = ?", (op_id,)).fetchone()
         return Operation.model_validate_json(row["payload"]) if row else None
+
+    def link_proposal_message(self, op: Operation, message_id: int) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT INTO proposal_messages VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                (op.chat_id, op.thread_id, message_id, op.id),
+            )
+
+    def proposal_id_for_message(self, room: Room, message_id: int) -> str | None:
+        row = self.db.execute(
+            "SELECT operation_id FROM proposal_messages WHERE chat = ? AND thread = ? "
+            "AND message_id = ?",
+            (room.chat_id, room.thread_id, message_id),
+        ).fetchone()
+        return str(row["operation_id"]) if row else None
+
+    def proposal_message_ids(self, op: Operation) -> list[int]:
+        return [
+            int(row["message_id"])
+            for row in self.db.execute(
+                "SELECT message_id FROM proposal_messages WHERE operation_id = ? "
+                "ORDER BY message_id",
+                (op.id,),
+            )
+        ]
 
     def due_operation(self, now: int) -> Operation | None:
         row = self.db.execute(
