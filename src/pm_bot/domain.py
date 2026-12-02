@@ -39,6 +39,26 @@ class Project:
     repository: str
     branch: str
     paths: tuple[str, ...]
+    issues_enabled: bool = True
+
+
+@dataclass(frozen=True)
+class Issue:
+    number: int
+    title: str
+    body: str
+    state: Literal["open", "closed"]
+    url: str
+    author: str = ""
+    app_id: int | None = None
+
+
+@dataclass(frozen=True)
+class IssueComment:
+    id: int
+    body: str
+    author: str
+    app_id: int | None = None
 
 
 @dataclass(frozen=True)

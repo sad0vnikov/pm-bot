@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -19,7 +20,8 @@ SCHEMA = """
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS projects (
-    slug TEXT PRIMARY KEY, repository TEXT NOT NULL, branch TEXT NOT NULL
+    slug TEXT PRIMARY KEY, repository TEXT NOT NULL, branch TEXT NOT NULL,
+    issues_enabled INTEGER NOT NULL DEFAULT 1 CHECK (issues_enabled IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS files (
     slug TEXT REFERENCES projects(slug), path TEXT NOT NULL, PRIMARY KEY (slug, path)
@@ -54,7 +56,55 @@ CREATE TABLE IF NOT EXISTS proposal_messages (
     PRIMARY KEY (chat, thread, message_id)
 );
 CREATE INDEX IF NOT EXISTS proposal_messages_operation ON proposal_messages(operation_id);
+CREATE TABLE IF NOT EXISTS issue_jobs (
+    project_slug TEXT PRIMARY KEY REFERENCES projects(slug),
+    id TEXT NOT NULL UNIQUE,
+    chat INTEGER NOT NULL,
+    thread INTEGER NOT NULL,
+    binding_id TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    next_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS issue_jobs_due ON issue_jobs(next_at);
+CREATE TABLE IF NOT EXISTS issue_job_changes (
+    job_id TEXT NOT NULL REFERENCES issue_jobs(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('created', 'updated', 'closed')),
+    issue_number INTEGER NOT NULL,
+    PRIMARY KEY (job_id, kind, issue_number)
+);
+CREATE TABLE IF NOT EXISTS issue_links (
+    project_slug TEXT NOT NULL REFERENCES projects(slug),
+    key TEXT NOT NULL,
+    issue_number INTEGER,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    comment_id INTEGER,
+    comment_pending INTEGER NOT NULL DEFAULT 0 CHECK (comment_pending IN (0, 1)),
+    PRIMARY KEY (project_slug, key)
+);
 """
+
+
+@dataclass(frozen=True)
+class IssueJob:
+    id: str
+    project_slug: str
+    room: Room
+    binding_id: str
+    attempts: int
+    created_at: int
+
+
+@dataclass(frozen=True)
+class IssueLink:
+    project_slug: str
+    key: str
+    issue_number: int | None
+    title: str
+    summary: str
+    comment_id: int | None
+    comment_pending: bool = False
 
 
 class Store:
@@ -65,6 +115,14 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        if not any(
+            row["name"] == "issues_enabled"
+            for row in self.db.execute("PRAGMA table_info(projects)")
+        ):
+            self.db.execute(
+                "ALTER TABLE projects ADD COLUMN issues_enabled INTEGER NOT NULL"
+                " DEFAULT 1 CHECK (issues_enabled IN (0, 1))"
+            )
 
     def close(self) -> None:
         self.db.close()
@@ -73,7 +131,8 @@ class Store:
         with self.db:
             return (
                 self.db.execute(
-                    "INSERT OR IGNORE INTO projects VALUES (?, ?, ?)", (slug, repository, branch)
+                    "INSERT OR IGNORE INTO projects (slug, repository, branch) VALUES (?, ?, ?)",
+                    (slug, repository, branch),
                 ).rowcount
                 == 1
             )
@@ -88,7 +147,142 @@ class Store:
                 "SELECT path FROM files WHERE slug = ? ORDER BY path", (slug,)
             )
         )
-        return Project(row["slug"], row["repository"], row["branch"], paths)
+        return Project(
+            row["slug"], row["repository"], row["branch"], paths, bool(row["issues_enabled"])
+        )
+
+    def set_issues_enabled(self, slug: str, enabled: bool) -> bool:
+        with self.db:
+            found = (
+                self.db.execute(
+                    "UPDATE projects SET issues_enabled = ? WHERE slug = ?", (enabled, slug)
+                ).rowcount
+                == 1
+            )
+            if not enabled:
+                self.db.execute("DELETE FROM issue_jobs WHERE project_slug = ?", (slug,))
+            return found
+
+    def due_issue_job(self, now: int) -> IssueJob | None:
+        row = self.db.execute(
+            """SELECT j.* FROM issue_jobs j JOIN projects p ON p.slug = j.project_slug
+               WHERE j.next_at <= ? AND p.issues_enabled
+               ORDER BY j.next_at, j.id LIMIT 1""",
+            (now,),
+        ).fetchone()
+        if row is None:
+            return None
+        return IssueJob(
+            row["id"],
+            row["project_slug"],
+            Room(row["chat"], row["thread"]),
+            row["binding_id"],
+            row["attempts"],
+            row["created_at"],
+        )
+
+    def issue_job_current(self, job: IssueJob) -> bool:
+        return (
+            self.db.execute(
+                """SELECT 1 FROM issue_jobs j JOIN projects p ON p.slug = j.project_slug
+               WHERE j.project_slug = ? AND j.id = ? AND p.issues_enabled""",
+                (job.project_slug, job.id),
+            ).fetchone()
+            is not None
+        )
+
+    def finish_issue_job(self, job: IssueJob) -> None:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM issue_jobs WHERE project_slug = ? AND id = ?",
+                (job.project_slug, job.id),
+            )
+
+    def defer_issue_job(self, job: IssueJob, next_at: int) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE issue_jobs SET next_at = ?, attempts = attempts + 1"
+                " WHERE project_slug = ? AND id = ?",
+                (next_at, job.project_slug, job.id),
+            )
+
+    def record_issue_changes(
+        self,
+        job: IssueJob,
+        *,
+        created: int | None = None,
+        updated: int | None = None,
+        closed: int | None = None,
+    ) -> None:
+        with self.db:
+            self.db.executemany(
+                """INSERT INTO issue_job_changes (job_id, kind, issue_number)
+                   SELECT id, ?, ? FROM issue_jobs WHERE project_slug = ? AND id = ?
+                   ON CONFLICT DO NOTHING""",
+                (
+                    (kind, number, job.project_slug, job.id)
+                    for kind, number in (
+                        ("created", created),
+                        ("updated", updated),
+                        ("closed", closed),
+                    )
+                    if number is not None
+                ),
+            )
+
+    def issue_changes(self, job: IssueJob) -> tuple[list[int], list[int], list[int]]:
+        changes: dict[str, list[int]] = {"created": [], "updated": [], "closed": []}
+        for row in self.db.execute(
+            """SELECT c.kind, c.issue_number FROM issue_job_changes c
+               JOIN issue_jobs j ON j.id = c.job_id
+               WHERE j.project_slug = ? AND j.id = ? ORDER BY c.issue_number""",
+            (job.project_slug, job.id),
+        ):
+            changes[row["kind"]].append(row["issue_number"])
+        return changes["created"], changes["updated"], changes["closed"]
+
+    def issue_links(self, slug: str) -> list[IssueLink]:
+        return [
+            IssueLink(
+                row["project_slug"],
+                row["key"],
+                row["issue_number"],
+                row["title"],
+                row["summary"],
+                row["comment_id"],
+                bool(row["comment_pending"]),
+            )
+            for row in self.db.execute(
+                "SELECT * FROM issue_links WHERE project_slug = ? ORDER BY key", (slug,)
+            )
+        ]
+
+    def save_issue_link(self, link: IssueLink) -> None:
+        with self.db:
+            self.db.execute(
+                """INSERT INTO issue_links VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(project_slug, key) DO UPDATE SET
+                   issue_number = excluded.issue_number, title = excluded.title,
+                   summary = excluded.summary, comment_id = excluded.comment_id,
+                   comment_pending = excluded.comment_pending""",
+                (
+                    link.project_slug,
+                    link.key,
+                    link.issue_number,
+                    link.title,
+                    link.summary,
+                    link.comment_id,
+                    link.comment_pending,
+                ),
+            )
+
+    def delete_issue_link(self, slug: str, key: str) -> None:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM issue_links WHERE project_slug = ? AND key = ?"
+                " AND issue_number IS NULL",
+                (slug, key),
+            )
 
     def set_file(self, slug: str, path: str, allowed: bool) -> bool:
         with self.db:
@@ -298,6 +492,21 @@ class Store:
     def save(self, op: Operation) -> None:
         with self.db:
             self._save_operation(op)
+
+    def save_committed(self, op: Operation, project: Project, now: int) -> None:
+        assert op.status == "committed" and op.commit is not None
+        with self.db:
+            row = self.db.execute("SELECT status FROM operations WHERE id = ?", (op.id,)).fetchone()
+            self._save_operation(op)
+            if row is not None and row["status"] == "committed":
+                return
+            self.db.execute("DELETE FROM issue_jobs WHERE project_slug = ?", (project.slug,))
+            self.db.execute(
+                """INSERT INTO issue_jobs (project_slug, id, chat, thread, binding_id,
+                                           created_at, next_at)
+                   SELECT slug, ?, ?, ?, ?, ?, ? FROM projects WHERE slug = ? AND issues_enabled""",
+                (op.id, op.chat_id, op.thread_id, op.binding_id, now, now, project.slug),
+            )
 
     def _save_operation(self, op: Operation) -> None:
         self.db.execute(

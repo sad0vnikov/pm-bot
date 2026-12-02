@@ -18,6 +18,8 @@ from pm_bot.config import Settings
 from pm_bot.db import Store
 from pm_bot.domain import ServiceError
 from pm_bot.github import GitHub
+from pm_bot.issue_model import OpenAIIssuePlanner
+from pm_bot.issues import IssueSync, process_issues
 from pm_bot.model import OpenAIEditor
 from pm_bot.telegram import TelegramAPI, TelegramError, Update
 
@@ -87,25 +89,30 @@ async def run(settings: Settings, key: bytes) -> None:
         ):
             telegram = TelegramAPI(web, settings.telegram_bot_token.get_secret_value())
             telegram_id, username = await telegram.identity()
+            github = GitHub(web, settings.github_app_id, key)
             bot = Bot(
                 store,
                 telegram,
-                GitHub(web, settings.github_app_id, key),
+                github,
                 OpenAIEditor(openai, settings.openai_model),
                 username=username,
                 telegram_id=telegram_id,
                 project_operator_id=settings.project_operator_id,
                 bind_admin_username=settings.bind_admin_username,
             )
+            issues = IssueSync(
+                store, github, OpenAIIssuePlanner(openai, settings.openai_model), bot.tell
+            )
             log.info("PM bot started")
             async with asyncio.TaskGroup() as group:
                 receiver = group.create_task(receive(store, telegram))
                 worker = group.create_task(process(store, bot))
+                issue_worker = group.create_task(process_issues(issues))
                 loop = asyncio.get_running_loop()
                 for signum in (signal.SIGINT, signal.SIGTERM):
-                    loop.add_signal_handler(signum, stop, receiver, worker)
+                    loop.add_signal_handler(signum, stop, receiver, worker, issue_worker)
                 try:
-                    await asyncio.gather(receiver, worker, return_exceptions=True)
+                    await asyncio.gather(receiver, worker, issue_worker, return_exceptions=True)
                 finally:
                     for signum in (signal.SIGINT, signal.SIGTERM):
                         loop.remove_signal_handler(signum)

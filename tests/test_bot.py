@@ -304,6 +304,71 @@ async def test_binding_username_only_and_operator_is_separate(scenario: Scenario
     assert s.store.binding(ALPHA) is None
 
 
+async def test_project_issues_is_a_private_operator_command(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    await s.say(PRIVATE, "/project_issues alpha", user_id=42)
+    assert s.telegram.messages[-1] == (
+        PRIVATE,
+        "Синхронизация GitHub Issues для проекта alpha включена.",
+    )
+
+    await s.say(PRIVATE, "/project_issues alpha off", username="lead_pm")
+    assert "доступна оператору" in s.telegram.messages[-1][1]
+    await s.say(ALPHA, "/project_issues alpha off", user_id=42)
+    binding = s.store.binding(ALPHA)
+    assert binding is not None and binding.project.issues_enabled
+
+    await s.say(PRIVATE, "/project_issues alpha off", user_id=42, username=None)
+    assert s.telegram.messages[-1] == (
+        PRIVATE,
+        "Синхронизация GitHub Issues для проекта alpha выключена.",
+    )
+    binding = s.store.binding(BETA)
+    assert binding is not None and not binding.project.issues_enabled
+    other_project = s.store.binding(GAMMA)
+    assert other_project is not None and other_project.project.issues_enabled
+
+    await s.say(PRIVATE, "/project_issues alpha on", user_id=42)
+    binding = s.store.binding(ALPHA)
+    assert binding is not None and binding.project.issues_enabled
+
+
+@pytest.mark.parametrize("flow", ["update", "review"])
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_issue_job_is_queued_only_after_a_confirmed_document_commit(
+    scenario: Scenario, flow: Literal["update", "review"], enabled: bool
+) -> None:
+    s = scenario
+    await s.setup_chats()
+    if not enabled:
+        await s.say(PRIVATE, "/project_issues alpha off", user_id=42)
+    if flow == "review":
+        await s.say(ALPHA, "решили: срок — пятница")
+        await s.say(ALPHA, "/review")
+        proposal = await s.due()
+        assert not s.github.commits
+        assert s.store.due_issue_job(s.time) is None
+        await s.say(ALPHA, f"/approve {proposal}")
+    else:
+        await s.say(ALPHA, "/update Зафиксируй срок")
+
+    [(_, op_id, _)] = s.github.commits
+    job = s.store.due_issue_job(s.time)
+    if enabled:
+        assert job is not None
+        assert (job.id, job.project_slug, job.room) == (op_id, "alpha", ALPHA)
+        s.store.finish_issue_job(job)
+    else:
+        assert job is None
+
+    count = len(s.telegram.documents)
+    await s.say(ALPHA, f"/resend {op_id}")
+    assert {room for room, _, _, _ in s.telegram.documents[count:]} == {ALPHA}
+    assert s.store.due_issue_job(s.time) is None
+    assert len(s.github.commits) == 1
+
+
 async def test_shared_repository_independent_chat_context_and_delivery(scenario: Scenario) -> None:
     s = scenario
     await s.setup_chats()
@@ -643,10 +708,13 @@ async def test_resend_recovers_an_uncertain_commit_and_sends_files(scenario: Sce
     assert op is not None
     await s.bot.uncertain(op)
     assert not s.telegram.documents
+    assert s.store.due_issue_job(s.time) is None
 
     await s.say(ALPHA, f"/resend {op_id}")
     assert [path for _, path, _, _ in s.telegram.documents] == [CHECKLIST, REQUIREMENTS]
     assert len(s.github.commits) == 1
+    job = s.store.due_issue_job(s.time)
+    assert job is not None and job.id == op_id
 
 
 async def test_proposal_after_edit_needs_new_evidence(scenario: Scenario) -> None:

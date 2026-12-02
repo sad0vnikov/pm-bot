@@ -30,7 +30,7 @@ from pm_bot.github import CommitLookup, branch_name, repository_name
 from pm_bot.telegram import CallbackQuery, Message, RepliedMessage, Update
 
 log = logging.getLogger(__name__)
-ADMIN_COMMANDS = {"project_create", "project_file_add", "project_file_remove"}
+ADMIN_COMMANDS = {"project_create", "project_file_add", "project_file_remove", "project_issues"}
 PROPOSAL_COMMANDS = {"approve", "reject", "resend"}
 MAX_ATTEMPTS = 3
 SUMMARY = "@summary"
@@ -209,7 +209,7 @@ class Bot:
                     "В группе используйте /update для правки документов. "
                     "Команда /review проверяет недавнюю переписку и предлагает правку. "
                     "Оператор настраивает проект командами /project_create, "
-                    "/project_file_add и /project_file_remove.",
+                    "/project_file_add, /project_file_remove и /project_issues.",
                 )
             elif command in ADMIN_COMMANDS:
                 if sender.id != self.project_operator_id:
@@ -306,6 +306,21 @@ class Bot:
             )
             self.store.create_project(slug, repository, branch)
             await self.tell(room, f"Проект {slug} создан. Добавьте файлы через /project_file_add.")
+            return
+        if command == "project_issues":
+            if len(parts) not in {1, 2} or (len(parts) == 2 and parts[1] not in {"on", "off"}):
+                raise UserError("Используйте /project_issues <проект> [on|off].")
+            project = self.store.project(parts[0])
+            if project is None:
+                raise UserError("Проект с таким именем не найден.")
+            enabled = project.issues_enabled
+            if len(parts) == 2:
+                enabled = parts[1] == "on"
+                self.store.set_issues_enabled(project.slug, enabled)
+            status = "включена" if enabled else "выключена"
+            await self.tell(
+                room, f"Синхронизация GitHub Issues для проекта {project.slug} {status}."
+            )
             return
         if len(parts) != 2:
             raise UserError(f"/{command} <проект> <путь к .md>")
@@ -707,7 +722,7 @@ class Bot:
         op.commit = sha
         op.changes = {}
         op.next_at = self.now()
-        self.store.save(op)
+        self.store.save_committed(op, project, self.now())
         await self.notify_commit(op, project)
 
     async def publish_status(self, op: Operation, text: str) -> None:
