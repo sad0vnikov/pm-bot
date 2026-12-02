@@ -110,6 +110,69 @@ async def test_issue_pages_filter_pull_requests_and_use_separate_token() -> None
     assert scopes == ["contents", "issues"]
 
 
+@pytest.mark.parametrize(
+    ("result", "failure"),
+    [
+        ({"data": {"createIssue": {"issue": {"number": 43, "parent": {"id": "parent"}}}}}, None),
+        ({"data": {"createIssue": {"issue": {"number": 43, "parent": None}}}}, OutcomeUnknown),
+        ({"data": {"createIssue": None}, "errors": [{"type": "FORBIDDEN"}]}, GitHubRejected),
+    ],
+)
+async def test_sub_issue_creation_uses_parent_node_in_mutation(
+    result: dict[str, Any], failure: type[ServiceError] | None
+) -> None:
+    scopes: list[str] = []
+    queries: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/graphql"
+        assert request.headers["Authorization"] == "Bearer issues-token"
+        payload = json.loads(request.content)
+        queries.append(payload["query"])
+        if len(queries) == 1:
+            assert payload["variables"] == {"owner": "team", "repo": "app", "number": 42}
+            return httpx.Response(
+                200, json={"data": {"repository": {"id": "repo", "issue": {"id": "parent"}}}}
+            )
+        assert "createIssue" in payload["query"]
+        assert payload["variables"] == {
+            "input": {
+                "repositoryId": "repo",
+                "parentIssueId": "parent",
+                "title": "Show the row number",
+                "body": "Details",
+            },
+        }
+        return httpx.Response(200, json=result)
+
+    async with client_for(handle, scopes) as client:
+        github = GitHub(client, 101, b"ignored")
+        if failure is None:
+            assert (
+                await github.create_sub_issue(PROJECT, 42, "Show the row number", "Details") == 43
+            )
+        else:
+            with pytest.raises(failure):
+                await github.create_sub_issue(PROJECT, 42, "Show the row number", "Details")
+    assert len(queries) == 2
+    assert scopes == ["issues"]
+
+
+async def test_sub_issue_parent_uses_rest_and_returns_none_for_no_parent() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.path == f"{REPO}/issues/43/parent":
+            return httpx.Response(200, json=issue(42))
+        assert request.url.path == f"{REPO}/issues/44/parent"
+        return httpx.Response(404, json={"message": "No parent"})
+
+    async with client_for(handle) as client:
+        github = GitHub(client, 101, b"ignored")
+        parent = await github.get_issue_parent(PROJECT, 43)
+        assert parent is not None and parent.number == 42
+        assert await github.get_issue_parent(PROJECT, 44) is None
+
+
 async def test_issue_and_comment_writes_return_app_provenance() -> None:
     comment = {
         "id": 42,

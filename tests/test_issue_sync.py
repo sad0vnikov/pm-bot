@@ -19,6 +19,8 @@ FIRST = "- [ ] Implement import"
 SECOND = "- [ ] Add monitoring"
 DONE = "- [x] #1 Implement import"
 SHA = "a" * 40
+FOLLOW_UP = "  - [ ] Show the row number for import errors"
+FOLLOW_UP_TITLE = "Show the row number for import errors"
 
 
 class GitHub:
@@ -28,6 +30,7 @@ class GitHub:
         self.sha = SHA
         self.docs: dict[str, str | None] = {PATH: FIRST}
         self.issues: dict[int, Issue] = {}
+        self.parents: dict[int, int] = {}
         self.comments: dict[int, list[IssueComment]] = {}
         self.creates = 0
         self.patches = 0
@@ -67,7 +70,9 @@ class GitHub:
             self.after_get_issue()
         return issue
 
-    async def create_issue(self, project: Project, title: str, body: str) -> Issue:
+    async def create_issue(
+        self, project: Project, title: str, body: str, *, parent: int | None = None
+    ) -> Issue:
         self.creates += 1
         if self.issue_not_sent:
             raise GitHubNotSent("connect")
@@ -75,11 +80,22 @@ class GitHub:
         issue = Issue(number, title, body, "open", LIST + str(number), "app[bot]", self.app_id)
         if self.lose_create != "missing":
             self.issues[number] = issue
+            if parent is not None:
+                self.parents[number] = parent
         if self.after_create:
             self.after_create()
         if self.lose_create is not None:
             raise OutcomeUnknown("timeout")
         return issue
+
+    async def get_issue_parent(self, project: Project, number: int) -> Issue | None:
+        parent = self.parents.get(number)
+        return self.issues[parent] if parent is not None else None
+
+    async def create_sub_issue(self, project: Project, parent: int, title: str, body: str) -> int:
+        assert parent in self.issues
+        issue = await self.create_issue(project, title, body, parent=parent)
+        return issue.number
 
     async def update_issue(
         self,
@@ -320,6 +336,85 @@ async def test_manual_match_edits_only_one_comment_and_keeps_status(scenario: Sc
     assert github.issues[7].body == "Author's description"
     assert github.issues[7].state == "open"
     assert "Выполнена" in github.comments[7][0].body
+
+
+async def test_nested_checklist_creates_parent_first_and_syncs_child_status(
+    scenario: Scenario,
+) -> None:
+    github = scenario.github
+    github.docs[PATH] = f"{FIRST}\n{FOLLOW_UP}"
+    scenario.enqueue(task(FOLLOW_UP, title=FOLLOW_UP_TITLE), task(FIRST))
+    await scenario.run()
+
+    assert github.creates == 2
+    assert github.issues[1].title == "Implement import"
+    assert github.issues[2].title == FOLLOW_UP_TITLE
+    assert github.parents == {2: 1}
+    assert f"/blob/{SHA}/{PATH}#L2" in github.comments[2][0].body
+
+    done = FOLLOW_UP.replace("[ ]", "[x]")
+    github.docs[PATH] = f"{FIRST}\n{done}"
+    scenario.enqueue(
+        task(done, title=FOLLOW_UP_TITLE, match="existing", number=2, status="completed"),
+        task(FIRST, match="existing", number=1),
+    )
+    await scenario.run()
+
+    assert github.creates == 2
+    assert github.issues[1].state == "open"
+    assert github.issues[2].state == "closed"
+
+
+async def test_sub_issue_create_recovers_after_restart_when_parent_is_explicit(
+    scenario: Scenario,
+) -> None:
+    github = scenario.github
+    github.issues[42] = Issue(42, "Import CSV", "", "open", LIST + "42")
+    github.docs[PATH] = f"- [Import CSV]({LIST}42)\n{FOLLOW_UP}"
+    github.lose_create = "committed"
+    scenario.enqueue(task(FOLLOW_UP, title=FOLLOW_UP_TITLE))
+    await scenario.run()
+
+    assert scenario.store.issue_links("demo")[0].issue_number is None
+    assert github.parents == {43: 42}
+    scenario.store.close()
+    scenario.store = Store(scenario.path)
+    scenario.now += 60
+    await scenario.run()
+
+    assert github.creates == 1
+    assert github.comment_creates == 1
+    assert scenario.store.issue_links("demo")[0].issue_number == 43
+
+
+@pytest.mark.parametrize("parent", ["- #42 or #43 Import", "- #99 Unknown", "- [ ] Import"])
+async def test_sub_issue_with_unresolved_parent_is_skipped(scenario: Scenario, parent: str) -> None:
+    github = scenario.github
+    for number in (42, 43):
+        github.issues[number] = Issue(number, "Import", "", "open", LIST + str(number))
+    github.docs[PATH] = f"{parent}\n{FOLLOW_UP}\n{SECOND}"
+    scenario.enqueue(task(FOLLOW_UP, title=FOLLOW_UP_TITLE), task(SECOND, title="Add monitoring"))
+    await scenario.run()
+
+    assert github.creates == 1
+    assert github.issues[44].title == "Add monitoring"
+    assert github.parents == {}
+    assert "Пропущены" in scenario.notifications[0][1]
+
+
+async def test_child_matched_to_a_different_parent_is_skipped(scenario: Scenario) -> None:
+    github = scenario.github
+    github.issues[42] = Issue(42, "Import CSV", "", "open", LIST + "42")
+    github.issues[43] = Issue(43, "Import JSON", "", "open", LIST + "43")
+    github.issues[44] = Issue(44, FOLLOW_UP_TITLE, "", "open", LIST + "44")
+    github.parents[44] = 43
+    github.docs[PATH] = f"- #42 Import CSV\n{FOLLOW_UP}"
+    scenario.enqueue(task(FOLLOW_UP, title=FOLLOW_UP_TITLE, match="existing", number=44))
+    await scenario.run()
+
+    assert github.creates == 0
+    assert github.comments == {}
+    assert github.parents == {44: 43}
 
 
 async def test_conflicting_refs_unknown_evidence_and_unconfirmed_terminal_status(

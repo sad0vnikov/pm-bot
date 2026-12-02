@@ -26,6 +26,18 @@ mutation($input: CreateCommitOnBranchInput!) {
 }
 """
 
+SUB_ISSUE_PARENT = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) { id issue(number: $number) { id } }
+}
+"""
+
+CREATE_SUB_ISSUE = """
+mutation($input: CreateIssueInput!) {
+  createIssue(input: $input) { issue { number parent { id } } }
+}
+"""
+
 TokenScope = Literal["contents", "issues"]
 CloseReason = Literal["completed", "not_planned"]
 WriteKind = Literal["commit", "issue"]
@@ -51,8 +63,8 @@ class GitHubRetry(ServiceError):
 
 
 class GitHubRejected(ServiceError):
-    def __init__(self, status_code: int) -> None:
-        super().__init__(f"GitHub: HTTP {status_code}.")
+    def __init__(self, status_code: int | None, message: str | None = None) -> None:
+        super().__init__(message or f"GitHub: HTTP {status_code}.")
         self.status_code = status_code
 
 
@@ -477,6 +489,82 @@ class GitHub:
         return await self._issue_request(
             project, "POST", "/issues", _parse_issue, payload={"title": title, "body": body}
         )
+
+    async def get_issue_parent(self, project: Project, number: int) -> Issue | None:
+        try:
+            return await self._issue_request(
+                project, "GET", f"/issues/{number}/parent", _parse_issue
+            )
+        except GitHubRejected as error:
+            if error.status_code != 404:
+                raise
+            return None
+
+    async def create_sub_issue(self, project: Project, parent: int, title: str, body: str) -> int:
+        owner, repo = project.repository.split("/")
+        try:
+            token = await self._token(project.repository, "issues")
+            lookup = await self._request(
+                "POST",
+                "/graphql",
+                token,
+                json={
+                    "query": SUB_ISSUE_PARENT,
+                    "variables": {"owner": owner, "repo": repo, "number": parent},
+                },
+            )
+            repository = lookup["data"]["repository"]
+            repo_id, parent_id = repository["id"], repository["issue"]["id"]
+            if not all(isinstance(value, str) and value for value in (repo_id, parent_id)):
+                raise ValueError
+        except (GitHubRejected, GitHubRetry):
+            raise
+        except (KeyError, TypeError, ValueError, ServiceError):
+            raise GitHubNotSent("GitHub: не удалось проверить родительскую Issue.") from None
+
+        # GitHub creates the issue and sets its parent in the same mutation.
+        result = await self._request(
+            "POST",
+            "/graphql",
+            token,
+            write="issue",
+            json={
+                "query": CREATE_SUB_ISSUE,
+                "variables": {
+                    "input": {
+                        "repositoryId": repo_id,
+                        "parentIssueId": parent_id,
+                        "title": title,
+                        "body": body,
+                    }
+                },
+            },
+        )
+        try:
+            child = result["data"]["createIssue"]["issue"]
+            number = child["number"]
+            if (
+                type(number) is int
+                and number > 0
+                and number != parent
+                and child["parent"]["id"] == parent_id
+            ):
+                return number
+        except (KeyError, TypeError):
+            pass
+        data, errors = result.get("data"), result.get("errors")
+        if (
+            (data is None or data == {"createIssue": None})
+            and isinstance(errors, list)
+            and errors
+            and all(isinstance(error, dict) for error in errors)
+        ):
+            types = {str(error.get("type")) for error in errors}
+            if types == {"RATE_LIMITED"}:
+                raise GitHubRetry(None)
+            if types and types <= {"FORBIDDEN", "NOT_FOUND", "UNPROCESSABLE", "VALIDATION"}:
+                raise GitHubRejected(None, "GitHub отклонил создание подзадачи.")
+        raise _unexpected_response(mutation=True)
 
     async def update_issue(
         self,

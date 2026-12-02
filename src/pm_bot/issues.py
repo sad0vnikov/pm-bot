@@ -3,14 +3,16 @@ import logging
 import re
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import cached_property
+from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 from typing import Literal, Protocol
 from urllib.parse import quote
 
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 from pm_bot.db import IssueJob, IssueLink, Store
 from pm_bot.domain import (
@@ -38,7 +40,7 @@ REF = re.compile(
     r"|(?<![\w/.-])(?:([\w.-]+/[\w.-]+))?#([1-9][0-9]{0,17})(?![0-9])",
     re.IGNORECASE,
 )
-TASK_BOX = re.compile(r"(?m)^[ \t]*(?:[-*+] +|[0-9]+\. +)?\[([ xX])\] ")
+TASK_BOX = re.compile(r"(?m)^[ \t]*(?:[-*+] +|[0-9]+[.)] +)?\[([ xX])\] ")
 STATUS = re.compile(
     r"(?im)(?:^[ \t]*(?:[-*+] *)?(?:status|статус)\s*[:—–-]\s*"
     r"|^[ \t]*(?:this +)?(?:task|issue|задача) +(?:is +)?"
@@ -60,6 +62,10 @@ class IssueGitHub(Protocol):
     async def list_issues(self, project: Project) -> list[Issue]: ...
     async def get_issue(self, project: Project, number: int) -> Issue: ...
     async def create_issue(self, project: Project, title: str, body: str) -> Issue: ...
+    async def get_issue_parent(self, project: Project, number: int) -> Issue | None: ...
+    async def create_sub_issue(
+        self, project: Project, parent: int, title: str, body: str
+    ) -> int: ...
     async def update_issue(
         self,
         project: Project,
@@ -102,14 +108,41 @@ class Snapshot:
     documents: dict[str, str]
 
     @cached_property
+    def lines(self) -> dict[str, list[str]]:
+        return {
+            path: text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for path, text in self.documents.items()
+        }
+
+    @cached_property
+    def tokens(self) -> dict[str, list[Token]]:
+        return {path: MARKDOWN.parse(text) for path, text in self.documents.items()}
+
+    @cached_property
+    def checklist_parents(self) -> dict[tuple[str, int], tuple[str, int]]:
+        parents = {}
+        for path, tokens in self.tokens.items():
+            items: list[int] = []
+            for token in tokens:
+                if token.type == "list_item_open":
+                    assert token.map is not None
+                    line = token.map[0]
+                    if items and TASK_BOX.match(self.lines[path][line]):
+                        parents[path, line] = (path, items[-1])
+                    items.append(line)
+                elif token.type == "list_item_close":
+                    items.pop()
+        return parents
+
+    @cached_property
     def code_blocks(self) -> dict[str, list[tuple[int, int]]]:
         return {
             path: [
                 (token.map[0], token.map[1])
-                for token in MARKDOWN.parse(text)
+                for token in tokens
                 if token.type in {"fence", "code_block"} and token.map is not None
             ]
-            for path, text in self.documents.items()
+            for path, tokens in self.tokens.items()
         }
 
     def equivalent(self, left: str, right: str) -> bool:
@@ -123,6 +156,7 @@ class TaskChange:
     task: IssueTask
     link: IssueLink
     sources: tuple[str, ...]
+    locations: tuple[tuple[str, int], ...]
 
     @property
     def target(self) -> int | str:
@@ -133,6 +167,7 @@ class TaskChange:
 class EvidenceSource:
     url: str
     lines: str
+    first_line: int
 
 
 def evidence_source(snapshot: Snapshot, evidence: IssueEvidence) -> EvidenceSource | None:
@@ -158,6 +193,7 @@ def evidence_source(snapshot: Snapshot, evidence: IssueEvidence) -> EvidenceSour
         f"https://github.com/{snapshot.project.repository}/blob/{snapshot.sha}/"
         f"{quote(evidence.path, safe='/')}#{lines}",
         document[line_start:line_end],
+        first - 1,
     )
 
 
@@ -166,14 +202,12 @@ def issue_key(evidence: list[IssueEvidence]) -> str:
     return sha256("\0".join(location).encode()).hexdigest()
 
 
-def explicit_numbers(
-    snapshot: Snapshot, sources: list[EvidenceSource]
-) -> tuple[set[int], set[int]]:
+def explicit_numbers(snapshot: Snapshot, lines: Iterable[str]) -> tuple[set[int], set[int]]:
     repo = snapshot.project.repository.casefold()
     local: set[int] = set()
     foreign: set[int] = set()
-    for source in sources:
-        refs = INLINE_LINK.sub(r"\1", source.lines)
+    for line in lines:
+        refs = INLINE_LINK.sub(r"\1", line)
         for url_repo, url_number, short_repo, short_number in REF.findall(refs):
             mentioned_repo = url_repo or short_repo
             target = local if not mentioned_repo or mentioned_repo.casefold() == repo else foreign
@@ -230,7 +264,7 @@ def prepare(
     ):
         return None
 
-    references, foreign = explicit_numbers(snapshot, sources)
+    references, foreign = explicit_numbers(snapshot, (source.lines for source in sources))
     if len(references) > 1:
         return None
     key = issue_key(task.evidence)
@@ -293,7 +327,41 @@ def prepare(
     link = link or IssueLink(
         snapshot.project.slug, key, number, task.title.strip(), task.summary.strip(), None
     )
-    return TaskChange(task, link, tuple(dict.fromkeys(source.url for source in sources)))
+    return TaskChange(
+        task,
+        link,
+        tuple(dict.fromkeys(source.url for source in sources)),
+        tuple(
+            (evidence.path, source.first_line)
+            for evidence, source in zip(task.evidence, sources, strict=True)
+        ),
+    )
+
+
+def parent_target(
+    snapshot: Snapshot,
+    parent_locations: set[tuple[str, int]],
+    issues: dict[int, Issue],
+    tasks_by_location: dict[tuple[str, int], set[int | str]],
+) -> tuple[bool, int | str | None]:
+    parents: set[int | str] = set()
+    for path, line in parent_locations:
+        text = snapshot.lines[path][line]
+        numbers, foreign = explicit_numbers(snapshot, [text])
+        candidates = tasks_by_location.get((path, line), set())
+        if foreign or len(numbers) > 1:
+            return True, None
+        if numbers:
+            number = next(iter(numbers))
+            if number not in issues or (candidates and candidates != {number}):
+                return True, None
+            parents.add(number)
+        elif len(candidates) == 1:
+            parents.update(candidates)
+        elif candidates or TASK_BOX.match(text):
+            return True, None
+        # A plain list item can group independent tasks.
+    return bool(parents), next(iter(parents)) if len(parents) == 1 else None
 
 
 def marker(link: IssueLink, suffix: str) -> str:
@@ -426,23 +494,60 @@ class IssueSync:
             for change in changes
             if change.link.issue_number is None
         )
-        skipped = len(plan.tasks) - len(changes)
-        pending = False
+        tasks_by_location: dict[tuple[str, int], set[int | str]] = {}
+        for change in changes:
+            for location in change.locations:
+                tasks_by_location.setdefault(location, set()).add(change.target)
+
+        eligible: dict[int | str, tuple[TaskChange, int | str | None]] = {}
+        order: TopologicalSorter[int | str] = TopologicalSorter()
         for change in changes:
             if targets[change.target] != 1 or (
                 change.link.issue_number is None
                 and new_titles[normalized_title(change.task.title)] != 1
             ):
-                skipped += 1
                 continue
-            try:
-                if not await self.apply(run, snapshot, change, links):
-                    skipped += 1
-            except PublicationPending:
-                pending = True
+            parent_locations = {
+                snapshot.checklist_parents[location]
+                for location in change.locations
+                if location in snapshot.checklist_parents
+            }
+            nested, parent = parent_target(snapshot, parent_locations, issues, tasks_by_location)
+            if nested and (parent is None or parent == change.target):
+                continue
+            eligible[change.target] = (change, parent)
+            if isinstance(parent, str):
+                order.add(change.target, parent)
+            else:
+                order.add(change.target)
+
+        try:
+            order.prepare()
+        except CycleError:
+            # Independent tasks can still be synchronized.
+            pass
+        applied: dict[int | str, int] = {}
+        pending = False
+        while order.is_active():
+            ready = order.get_ready()
+            for target in ready:
+                item = eligible.get(target)
+                if item is None:
+                    continue
+                change, parent = item
+                number = applied.get(parent) if isinstance(parent, str) else parent
+                if parent is not None and number is None:
+                    continue
+                try:
+                    result = await self.apply(run, snapshot, change, links, number)
+                    if result is not None:
+                        applied[target] = result
+                except PublicationPending:
+                    pending = True
+            order.done(*ready)
         if pending:
             raise PublicationPending("GitHub пока не подтвердил изменение Issue или комментария.")
-        return skipped
+        return len(plan.tasks) - len(applied)
 
     async def authored(self, project: Project, item: Issue | IssueComment) -> bool:
         if not item.author.casefold().endswith("[bot]"):
@@ -488,24 +593,34 @@ class IssueSync:
         return links
 
     async def apply(
-        self, run: IssueRun, snapshot: Snapshot, change: TaskChange, links: dict[str, IssueLink]
-    ) -> bool:
+        self,
+        run: IssueRun,
+        snapshot: Snapshot,
+        change: TaskChange,
+        links: dict[str, IssueLink],
+        parent: int | None,
+    ) -> int | None:
         job = run.job
         link = change.link
         self.check_job(job, snapshot.project)
         if link.issue_number is None:
             if link.key in links:
                 raise PublicationPending
-            issue = await self.create(run, snapshot, change)
-            change = replace(change, link=replace(link, issue_number=issue.number))
+            number = await self.create(run, snapshot, change, parent)
+            change = replace(change, link=replace(link, issue_number=number))
             self.check_job(job, snapshot.project)
-            await self.update_comment(run, snapshot, change, issue.number)
-            return True
+            await self.update_comment(run, snapshot, change, number)
+            return number
 
         issue = await self.github.get_issue(snapshot.project, link.issue_number)
         owners = owner_markers(issue.body) if await self.authored(snapshot.project, issue) else []
         if owners and owners != [(link.project_slug, link.key)]:
-            return False
+            return None
+        if parent is not None:
+            current_parent = await self.github.get_issue_parent(snapshot.project, issue.number)
+            expected_url = f"https://github.com/{snapshot.project.repository}/issues/{parent}"
+            if current_parent is None or current_parent.url.casefold() != expected_url.casefold():
+                return None
 
         self.check_job(job, snapshot.project)
         comment_error = None
@@ -522,9 +637,11 @@ class IssueSync:
             await self.close_owned(run, snapshot, issue.number, link.key, reason)
         if comment_error is not None:
             raise comment_error
-        return True
+        return issue.number
 
-    async def create(self, run: IssueRun, snapshot: Snapshot, change: TaskChange) -> Issue:
+    async def create(
+        self, run: IssueRun, snapshot: Snapshot, change: TaskChange, parent: int | None
+    ) -> int:
         await self.write_guard(run.job, snapshot)
         link = change.link
         self.store.save_issue_link(link)
@@ -535,15 +652,21 @@ class IssueSync:
             "Актуальные сведения из документов бот ведёт в комментарии."
         )
         try:
-            issue = await self.github.create_issue(snapshot.project, link.title, body)
+            if parent is None:
+                issue = await self.github.create_issue(snapshot.project, link.title, body)
+                number = issue.number
+            else:
+                number = await self.github.create_sub_issue(
+                    snapshot.project, parent, link.title, body
+                )
         except (GitHubNotSent, GitHubRejected, GitHubRetry):
             self.store.delete_issue_link(link.project_slug, link.key)
             raise
         except OutcomeUnknown:
             raise PublicationPending from None
-        self.store.save_issue_link(replace(link, issue_number=issue.number))
-        run.record(created=issue.number)
-        return issue
+        self.store.save_issue_link(replace(link, issue_number=number))
+        run.record(created=number)
+        return number
 
     async def close_owned(
         self,
