@@ -10,7 +10,6 @@ from uuid import NAMESPACE_OID, uuid5
 
 from pm_bot.db import Store
 from pm_bot.domain import (
-    CONTEXT_MESSAGES,
     DAY,
     MAX_EDIT_BYTES,
     Binding,
@@ -21,6 +20,8 @@ from pm_bot.domain import (
     Operation,
     OutcomeUnknown,
     Project,
+    ReviewPart,
+    ReviewWork,
     Room,
     ServiceError,
     UserError,
@@ -363,67 +364,127 @@ class Bot:
     async def review(self, room: Room, *, manual: bool = False) -> None:
         now = self.now()
         binding = self.store.binding(room)
-        since = now - self.store.update_interval_seconds if manual else None
-        trigger_ids = self.store.review_message_ids(room, now, since=since)
-        if manual and not trigger_ids:
-            await self.tell(room, "За этот интервал я не получила сообщений для разбора.")
+        work = self.store.review_work(room)
+        if work and (binding is None or work.binding_id != binding.id):
+            self.store.save_review_step(room, None)
+            work = None
+        if not binding or not binding.project.paths:
+            queued = self.store.review_message_ids(room, now, include_paused=False)
+            self.store.save_review_step(room, None, consumed=queued)
             return
-        if not binding or not binding.project.paths or not trigger_ids:
-            self.store.complete_review(room, now, None, since=since)
+        if work and manual:
+            await self.tell(room, "Разбор переписки уже идёт.")
             return
-
-        batches = [(trigger_ids, CONTEXT_MESSAGES)]
-        made_proposal = had_proposal = False
-        over_limit = 0
-        invalid_patch: UserError | None = None
-        while batches:
-            batch, context_limit = batches.pop()
-            pending_ids = set(batch)
-            notes = self.store.context(room, now, through=batch[-1], include_ids=batch)
-            context_ids = [note.message_id for note in notes if note.message_id not in pending_ids]
-            excess = len(context_ids) - context_limit
-            if excess > 0:
-                context_ids = context_ids[excess:]
-                kept_ids = pending_ids | set(context_ids)
-                notes = [note for note in notes if note.message_id in kept_ids]
-            try:
-                proposal, existing = await self.prepare_review(binding, batch, notes)
-            except EditorContextTooLarge:
-                if context_ids:
-                    batches.append((batch, len(context_ids) // 2))
-                elif len(batch) > 1:
-                    middle = len(batch) // 2
-                    batches.append((batch[middle:], CONTEXT_MESSAGES // 2))
-                    batches.append((batch[:middle], CONTEXT_MESSAGES // 2))
-                else:
-                    over_limit += 1
-                continue
-            except UserError as error:
-                invalid_patch = invalid_patch or error
-                continue
-            except ServiceError:
+        if work is None:
+            since = now - self.store.update_interval_seconds if manual else None
+            ids = self.store.review_message_ids(room, now, since=since, include_paused=manual)
+            if not ids:
                 if manual:
-                    raise
-                if self.store.defer_review(room, self.now()) == MAX_ATTEMPTS:
-                    log.warning("Proactive review still failed after %s attempts", MAX_ATTEMPTS)
+                    await self.tell(room, "За этот интервал я не получила сообщений для разбора.")
                 return
-            self.store.complete_review(room, now, proposal, since=since, trigger_ids=batch)
-            made_proposal |= proposal is not None
-            had_proposal |= existing
-        if over_limit or invalid_patch is not None:
-            attempts = self.store.defer_review(room, self.now())
-            if invalid_patch is not None:
-                if manual:
-                    await self.tell(room, str(invalid_patch))
-                elif attempts == 1:
-                    log.info("Proactive change did not pass validation")
-            if over_limit and (manual or attempts == 1):
-                await self.tell(
-                    room,
-                    f"Лимит контекста модели помешал разобрать сообщения — {over_limit}.",
-                )
-        elif manual and not made_proposal:
-            if had_proposal:
+            work = ReviewWork(
+                binding_id=binding.id, manual=manual, parts=[ReviewPart(ids=ids, ready_at=now)]
+            )
+            self.store.save_review_step(room, work)
+
+        index = next((i for i, part in enumerate(work.parts) if part.ready_at <= now), None)
+        if index is None:
+            return
+        part = work.parts.pop(index)
+        await self.review_part(binding, work, part, index, now)
+        if not work.parts:
+            await self.report_review(room, work)
+
+    async def review_part(
+        self, binding: Binding, work: ReviewWork, part: ReviewPart, index: int, now: int
+    ) -> None:
+        room = binding.room
+        ids = set(part.ids)
+        include_ids = part.ids if part.previous_id is None else [part.previous_id, *part.ids]
+        notes = self.store.context(room, now, through=part.ids[-1], include_ids=include_ids)
+        triggers = [
+            note
+            for note in notes
+            if note.message_id in ids and (work.manual or note.queued_at is not None)
+        ]
+        if not triggers:
+            self.store.save_review_step(room, work)
+            return
+        part.ids = [note.message_id for note in triggers]
+        required_ids = set(part.ids)
+        if part.previous_id is not None:
+            required_ids.add(part.previous_id)
+        context_ids = [note.message_id for note in notes if note.message_id not in required_ids]
+        extra_ids = context_ids[max(0, len(context_ids) - part.context_limit) :]
+        kept_ids = required_ids | set(extra_ids)
+        notes = [note for note in notes if note.message_id in kept_ids]
+
+        try:
+            proposal, existing = await self.prepare_review(binding, part.ids, notes)
+        except EditorContextTooLarge:
+            if extra_ids:
+                part.context_limit = len(extra_ids) // 2
+                work.parts.insert(index, part)
+            elif len(part.ids) > 1:
+                self.split_review_part(work, part, index)
+            elif any(note.message_id == part.previous_id for note in notes):
+                part.previous_id = None
+                work.parts.insert(index, part)
+            else:
+                work.too_large += 1
+                self.store.save_review_step(room, work, paused=triggers)
+                return
+            self.store.save_review_step(room, work)
+        except UserError as error:
+            if len(part.ids) > 1:
+                self.split_review_part(work, part, index)
+                self.store.save_review_step(room, work)
+            else:
+                self.retry_review_part(room, work, part, triggers, error)
+        except ServiceError as error:
+            self.retry_review_part(room, work, part, triggers, error)
+        else:
+            work.made_proposal |= proposal is not None
+            work.had_proposal |= existing
+            self.store.save_review_step(room, work, proposal=proposal, consumed=part.ids)
+
+    @staticmethod
+    def split_review_part(work: ReviewWork, part: ReviewPart, index: int) -> None:
+        middle = len(part.ids) // 2
+        left, right = part.ids[:middle], part.ids[middle:]
+        work.parts[index:index] = [
+            ReviewPart(
+                ids=left, context_limit=0, previous_id=part.previous_id, ready_at=part.ready_at
+            ),
+            ReviewPart(ids=right, context_limit=0, previous_id=left[-1], ready_at=part.ready_at),
+        ]
+
+    def retry_review_part(
+        self,
+        room: Room,
+        work: ReviewWork,
+        part: ReviewPart,
+        triggers: list[Note],
+        error: UserError | ServiceError,
+    ) -> None:
+        part.attempts += 1
+        if part.attempts < MAX_ATTEMPTS:
+            part.ready_at = self.now() + 60
+            work.parts.append(part)
+            self.store.save_review_step(room, work)
+        else:
+            work.problem = work.problem or str(error)
+            self.store.save_review_step(room, work, paused=triggers)
+
+    async def report_review(self, room: Room, work: ReviewWork) -> None:
+        if work.problem:
+            await self.tell(room, work.problem)
+        if work.too_large:
+            await self.tell(
+                room, f"Лимит контекста модели помешал разобрать сообщения — {work.too_large}."
+            )
+        if work.manual and not (work.made_proposal or work.problem or work.too_large):
+            if work.had_proposal:
                 await self.tell(room, "По этой переписке уже подготовлено предложение.")
             else:
                 await self.tell(room, "В недавней переписке я не нашла правок для документов.")
@@ -761,17 +822,19 @@ class Bot:
     async def prepare_replacement(
         self, binding: Binding, replacement_id: str, op: Operation
     ) -> Operation | None:
-        try:
+        if op.kind != "proactive":
             return await self.prepare(
                 binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1
             )
-        except EditorContextTooLarge:
-            if op.kind != "proactive":
-                raise
-            required_ids = set(op.trigger_ids) | op.sources.keys()
-            notes = self.store.context(
-                op.room, self.now(), through=max(op.trigger_ids), include_ids=sorted(required_ids)
+        required_ids = set(op.trigger_ids) | op.sources.keys()
+        notes = self.store.context(
+            op.room, self.now(), through=max(op.trigger_ids), include_ids=sorted(required_ids)
+        )
+        try:
+            return await self.prepare(
+                binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1, notes=notes
             )
+        except EditorContextTooLarge:
             selected = [note for note in notes if note.message_id in required_ids]
             if len(selected) == len(notes):
                 raise

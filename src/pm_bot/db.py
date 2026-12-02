@@ -13,6 +13,7 @@ from pm_bot.domain import (
     Note,
     Operation,
     Project,
+    ReviewWork,
     Room,
 )
 
@@ -41,9 +42,14 @@ CREATE TABLE IF NOT EXISTS messages (
     PRIMARY KEY (chat, thread, id)
 );
 CREATE INDEX IF NOT EXISTS messages_queue ON messages(queued_at) WHERE queued_at IS NOT NULL;
-CREATE TABLE IF NOT EXISTS review_retries (
+CREATE TABLE IF NOT EXISTS review_work (
     chat INTEGER NOT NULL, thread INTEGER NOT NULL, ready_at INTEGER NOT NULL,
-    attempts INTEGER NOT NULL, PRIMARY KEY (chat, thread)
+    payload TEXT NOT NULL, PRIMARY KEY (chat, thread)
+);
+CREATE TABLE IF NOT EXISTS review_paused (
+    chat INTEGER NOT NULL, thread INTEGER NOT NULL, id INTEGER NOT NULL, version INTEGER NOT NULL,
+    PRIMARY KEY (chat, thread, id),
+    FOREIGN KEY (chat, thread, id) REFERENCES messages ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS operations (
     id TEXT PRIMARY KEY, chat INTEGER NOT NULL, thread INTEGER NOT NULL,
@@ -75,6 +81,9 @@ CREATE TABLE IF NOT EXISTS issue_jobs (
     next_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS issue_jobs_due ON issue_jobs(next_at);
+CREATE TABLE IF NOT EXISTS issue_cooldowns (
+    repository TEXT PRIMARY KEY COLLATE NOCASE, ready_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS issue_job_changes (
     job_id TEXT NOT NULL REFERENCES issue_jobs(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('created', 'updated', 'closed')),
@@ -174,9 +183,11 @@ class Store:
     def due_issue_job(self, now: int) -> IssueJob | None:
         row = self.db.execute(
             """SELECT j.* FROM issue_jobs j JOIN projects p ON p.slug = j.project_slug
+               LEFT JOIN issue_cooldowns c ON c.repository = p.repository COLLATE NOCASE
                WHERE j.next_at <= ? AND p.issues_enabled
+                 AND COALESCE(c.ready_at, 0) <= ?
                ORDER BY j.next_at, j.id LIMIT 1""",
-            (now,),
+            (now, now),
         ).fetchone()
         if row is None:
             return None
@@ -212,6 +223,15 @@ class Store:
                 "UPDATE issue_jobs SET next_at = ?, attempts = attempts + 1"
                 " WHERE project_slug = ? AND id = ?",
                 (next_at, job.project_slug, job.id),
+            )
+
+    def record_issue_cooldown(self, repository: str, ready_at: int) -> None:
+        with self.db:
+            self.db.execute(
+                """INSERT INTO issue_cooldowns VALUES (?, ?)
+                   ON CONFLICT(repository) DO UPDATE SET
+                   ready_at = max(issue_cooldowns.ready_at, excluded.ready_at)""",
+                (repository, ready_at),
             )
 
     def record_issue_changes(
@@ -324,7 +344,7 @@ class Store:
             if removed:
                 self.db.execute("DELETE FROM messages WHERE chat = ?", (chat,))
                 self.db.execute("DELETE FROM operations WHERE chat = ?", (chat,))
-                self.db.execute("DELETE FROM review_retries WHERE chat = ?", (chat,))
+                self.db.execute("DELETE FROM review_work WHERE chat = ?", (chat,))
             return removed
 
     def poll_offset(self, now: int) -> int | None:
@@ -412,18 +432,24 @@ class Store:
             for row in rows
         ]
 
-    def review_message_ids(self, room: Room, now: int, *, since: int | None = None) -> list[int]:
+    def review_message_ids(
+        self, room: Room, now: int, *, since: int | None = None, include_paused: bool = True
+    ) -> list[int]:
         return [
             int(row["id"])
             for row in self.db.execute(
-                """SELECT id FROM messages WHERE chat = ? AND thread = ?
-                   AND date > ? AND (? OR queued_at <= ?) ORDER BY id""",
+                """SELECT m.id FROM messages m
+                   LEFT JOIN review_paused p USING (chat, thread, id)
+                   WHERE m.chat = ? AND m.thread = ? AND m.date > ?
+                     AND (? OR m.queued_at <= ?) AND (? OR p.version IS NOT m.version)
+                   ORDER BY m.id""",
                 (
                     room.chat_id,
                     room.thread_id,
                     now - DAY if since is None else since,
                     since is not None,
                     now,
+                    include_paused,
                 ),
             )
         ]
@@ -455,62 +481,60 @@ class Store:
 
     def due_room(self, now: int) -> Room | None:
         row = self.db.execute(
-            """SELECT m.chat, m.thread FROM messages m
-               LEFT JOIN review_retries r ON r.chat = m.chat AND r.thread = m.thread
-               WHERE m.queued_at <= ? AND COALESCE(r.ready_at, 0) <= ?
+            """SELECT chat, thread, ready_at FROM review_work WHERE ready_at <= ?
+               UNION ALL
+               SELECT m.chat, m.thread, min(m.queued_at) + ? AS ready_at FROM messages m
+               LEFT JOIN review_work w USING (chat, thread)
+               LEFT JOIN review_paused p USING (chat, thread, id)
+               WHERE w.chat IS NULL AND p.version IS NOT m.version AND m.queued_at <= ?
                GROUP BY m.chat, m.thread
-               ORDER BY min(m.queued_at) LIMIT 1""",
-            (now - self.update_interval_seconds, now),
+               ORDER BY ready_at, chat, thread LIMIT 1""",
+            (now, self.update_interval_seconds, now - self.update_interval_seconds),
         ).fetchone()
         return Room(row["chat"], row["thread"]) if row else None
 
-    def defer_review(self, room: Room, now: int) -> int:
-        with self.db:
-            row = self.db.execute(
-                """INSERT INTO review_retries VALUES (?, ?, ?, 1)
-                   ON CONFLICT(chat, thread) DO UPDATE SET
-                   attempts = attempts + 1, ready_at = excluded.ready_at
-                   RETURNING attempts""",
-                (room.chat_id, room.thread_id, now + 60),
-            ).fetchone()
-        return int(row["attempts"])
+    def review_work(self, room: Room) -> ReviewWork | None:
+        row = self.db.execute(
+            "SELECT payload FROM review_work WHERE chat = ? AND thread = ?",
+            (room.chat_id, room.thread_id),
+        ).fetchone()
+        return ReviewWork.model_validate_json(row["payload"]) if row else None
 
-    def complete_review(
+    def save_review_step(
         self,
         room: Room,
-        through: int,
-        proposal: Operation | None,
+        work: ReviewWork | None,
         *,
-        since: int | None = None,
-        trigger_ids: list[int] | None = None,
+        proposal: Operation | None = None,
+        consumed: list[int] | None = None,
+        paused: list[Note] | None = None,
     ) -> None:
+        room_ids = (room.chat_id, room.thread_id)
         with self.db:
             if proposal is not None:
                 self._save_operation(proposal)
-            self.db.execute(
-                "UPDATE messages SET queued_at = NULL "
-                "WHERE chat = ? AND thread = ? AND queued_at <= ? AND (? IS NULL OR date > ?) "
-                "AND (? OR id IN (SELECT value FROM json_each(?)))",
-                (
-                    room.chat_id,
-                    room.thread_id,
-                    through,
-                    since,
-                    since,
-                    trigger_ids is None,
-                    json.dumps(trigger_ids or []),
-                ),
-            )
-
-            self.db.execute(
-                """DELETE FROM review_retries WHERE chat = ? AND thread = ?
-                   AND NOT EXISTS (
-                       SELECT 1 FROM messages m
-                       WHERE m.chat = review_retries.chat AND m.thread = review_retries.thread
-                       AND m.queued_at IS NOT NULL
-                   )""",
-                (room.chat_id, room.thread_id),
-            )
+            if consumed:
+                self.db.execute(
+                    """UPDATE messages SET queued_at = NULL WHERE chat = ? AND thread = ?
+                       AND id IN (SELECT value FROM json_each(?))""",
+                    (*room_ids, json.dumps(consumed)),
+                )
+            if paused:
+                self.db.executemany(
+                    """INSERT INTO review_paused VALUES (?, ?, ?, ?)
+                       ON CONFLICT(chat, thread, id) DO UPDATE SET version = excluded.version""",
+                    ((*room_ids, note.message_id, note.version) for note in paused),
+                )
+            if work and work.parts:
+                ready_at = min(part.ready_at for part in work.parts)
+                self.db.execute(
+                    """INSERT INTO review_work VALUES (?, ?, ?, ?)
+                       ON CONFLICT(chat, thread) DO UPDATE SET
+                       ready_at = excluded.ready_at, payload = excluded.payload""",
+                    (*room_ids, ready_at, work.model_dump_json()),
+                )
+            else:
+                self.db.execute("DELETE FROM review_work WHERE chat = ? AND thread = ?", room_ids)
 
     def save(self, op: Operation) -> None:
         with self.db:
@@ -544,9 +568,15 @@ class Store:
                 "SELECT sequence FROM issue_commit_attempts WHERE operation_id = ?", (op.id,)
             ).fetchone()
             if attempt is None:
-                # Legacy operations lack a sequence. Only a recovered branch tip is current.
+                # An ancestor can seed the first sync, but cannot supersede a known bot commit.
                 if recovery_head is not None and recovery_head != op.commit:
-                    return
+                    newer = self.db.execute(
+                        """SELECT 1 FROM issue_commit_watermarks WHERE project_slug = ?
+                           UNION ALL SELECT 1 FROM issue_jobs WHERE project_slug = ? LIMIT 1""",
+                        (project.slug, project.slug),
+                    ).fetchone()
+                    if newer is not None:
+                        return
                 sequence = self._record_commit_sequence(op.id)
             else:
                 sequence = int(attempt["sequence"])

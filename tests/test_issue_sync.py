@@ -35,6 +35,7 @@ class GitHub:
         self.comment_patches = 0
         self.lose_create: Literal["committed", "missing"] | None = None
         self.lose_comment = False
+        self.lose_comment_without_creation = False
         self.read_paths: list[str] = []
         self.reason: str | None = None
         self.after_create: Callable[[], object] | None = None
@@ -42,6 +43,7 @@ class GitHub:
         self.before_issue_patch: Callable[[], object] | None = None
         self.before_comment_patch: Callable[[], object] | None = None
         self.list_retry_count = 0
+        self.list_retry_after: int | None = None
         self.issue_not_sent = False
         self.comment_not_sent = False
 
@@ -56,7 +58,7 @@ class GitHub:
     async def list_issues(self, project: Project) -> list[Issue]:
         if self.list_retry_count:
             self.list_retry_count -= 1
-            raise GitHubRetry(None)
+            raise GitHubRetry(self.list_retry_after)
         return list(self.issues.values())
 
     async def get_issue(self, project: Project, number: int) -> Issue:
@@ -110,6 +112,8 @@ class GitHub:
         self.comment_creates += 1
         if self.comment_not_sent:
             raise GitHubNotSent("connect")
+        if self.lose_comment_without_creation:
+            raise OutcomeUnknown("timeout before comment appeared")
         comment = IssueComment(self.comment_creates, body, "app[bot]", self.app_id)
         self.comments.setdefault(number, []).append(comment)
         if self.lose_comment:
@@ -481,6 +485,42 @@ async def test_fence_with_info_string_stays_open(scenario: Scenario, fence: str)
     assert github.patches == 1
 
 
+@pytest.mark.parametrize(
+    ("document", "closed"),
+    [
+        (f"Example:\n\n    {DONE}\n", False),
+        (f"- Example:\n\n    ~~~md\n    {DONE}\n    ~~~\n", False),
+        (f"> ```md\n> {DONE}\n> ```\n", False),
+        (f"- Parent\n    {DONE}\n", True),
+    ],
+)
+async def test_markdown_structure_distinguishes_code_and_nested_checklists(
+    scenario: Scenario, document: str, closed: bool
+) -> None:
+    scenario.enqueue(task(FIRST))
+    await scenario.run()
+    scenario.github.docs[PATH] = document
+    scenario.enqueue(task(DONE, status="completed", match="existing", number=1))
+    await scenario.run()
+
+    assert scenario.github.issues[1].state == ("closed" if closed else "open")
+
+
+async def test_pending_comment_does_not_prevent_later_close(scenario: Scenario) -> None:
+    scenario.github.lose_comment_without_creation = True
+    scenario.enqueue(task(FIRST))
+    await scenario.run()
+    assert scenario.store.issue_links("demo")[0].comment_pending
+
+    scenario.github.docs[PATH] = DONE
+    scenario.enqueue(task(DONE, status="completed", match="existing", number=1))
+    await scenario.run()
+
+    assert scenario.github.issues[1].state == "closed"
+    assert scenario.github.comment_creates == 1
+    assert not scenario.github.comments
+
+
 async def test_secondary_rate_limit_without_header_uses_exponential_backoff(
     scenario: Scenario,
 ) -> None:
@@ -498,6 +538,25 @@ async def test_secondary_rate_limit_without_header_uses_exponential_backoff(
     scenario.now += 1
     await scenario.run()
     assert github.creates == 1
+
+
+async def test_new_commit_and_restart_preserve_retry_after(scenario: Scenario) -> None:
+    scenario.github.list_retry_count = 1
+    scenario.github.list_retry_after = 120
+    start = scenario.now
+    scenario.enqueue(task(FIRST))
+    await scenario.run()
+    assert scenario.store.due_issue_job(start + 119) is None
+
+    scenario.now += 1
+    scenario.enqueue(task(FIRST))
+    scenario.store.close()
+    scenario.store = Store(scenario.path)
+    assert scenario.store.due_issue_job(start + 119) is None
+
+    scenario.now = start + 120
+    await scenario.run()
+    assert scenario.github.creates == 1
 
 
 async def test_failed_connection_releases_issue_and_comment_creation_reservations(

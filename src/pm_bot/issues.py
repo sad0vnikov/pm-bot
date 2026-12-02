@@ -5,9 +5,12 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from functools import cached_property
 from hashlib import sha256
 from typing import Literal, Protocol
 from urllib.parse import quote
+
+from markdown_it import MarkdownIt
 
 from pm_bot.db import IssueJob, IssueLink, Store
 from pm_bot.domain import (
@@ -46,7 +49,7 @@ STATUS = re.compile(
 )
 CANCELLED = re.compile(r"(?i)^(?:cancelled|canceled|not planned|отмен[её]н[аоы]?|отказались)$")
 MENTION = re.compile(r"(?<![\w@])@([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9_-]+)?)")
-FENCE = re.compile(r"(?m)^ {0,3}(`{3,}|~{3,})([^\r\n]*)")
+MARKDOWN = MarkdownIt("commonmark")
 
 
 class IssueGitHub(Protocol):
@@ -98,6 +101,17 @@ class Snapshot:
     sha: str
     documents: dict[str, str]
 
+    @cached_property
+    def code_blocks(self) -> dict[str, list[tuple[int, int]]]:
+        return {
+            path: [
+                (token.map[0], token.map[1])
+                for token in MARKDOWN.parse(text)
+                if token.type in {"fence", "code_block"} and token.map is not None
+            ]
+            for path, text in self.documents.items()
+        }
+
     def equivalent(self, left: str, right: str) -> bool:
         prefix = f"https://github.com/{self.project.repository}/blob/"
         pattern = re.compile(re.escape(prefix) + r"[^/\s]+/")
@@ -123,9 +137,10 @@ class EvidenceSource:
 
 def evidence_source(snapshot: Snapshot, evidence: IssueEvidence) -> EvidenceSource | None:
     document = snapshot.documents.get(evidence.path)
-    fragment = evidence.quote.strip()
+    fragment = evidence.quote.replace("\r\n", "\n").replace("\r", "\n").strip()
     if document is None or not fragment:
         return None
+    document = document.replace("\r\n", "\n").replace("\r", "\n")
     start = document.find(fragment)
     if start < 0 or document.find(fragment, start + 1) >= 0:
         return None
@@ -134,21 +149,10 @@ def evidence_source(snapshot: Snapshot, evidence: IssueEvidence) -> EvidenceSour
     line_end = document.find("\n", start + len(fragment))
     if line_end < 0:
         line_end = len(document)
-    fence = ""
-    for match in FENCE.finditer(document, 0, line_end):
-        marks, suffix = match.groups()
-        if not fence and marks[0] == "`" and "`" in suffix:
-            continue
-        if match.start() >= line_start:
-            return None
-        if not fence:
-            fence = marks
-        elif fence[0] == marks[0] and len(marks) >= len(fence) and not suffix.strip(" \t"):
-            fence = ""
-    if fence:
-        return None
     first = document.count("\n", 0, start) + 1
     last = first + fragment.count("\n")
+    if any(first <= end and last > begin for begin, end in snapshot.code_blocks[evidence.path]):
+        return None
     lines = f"L{first}" + (f"-L{last}" if first != last else "")
     return EvidenceSource(
         f"https://github.com/{snapshot.project.repository}/blob/{snapshot.sha}/"
@@ -368,14 +372,16 @@ class IssueSync:
         except (IssueContextTooLarge, GitHubRejected, UserError) as error:
             await self.finish(run, project, problem=str(error))
         except ServiceError as error:
+            now = self.now()
+            rate_delay = 0
+            if isinstance(error, GitHubRetry):
+                rate_delay = (
+                    error.retry_after if error.retry_after is not None else 60 * 2**job.attempts
+                )
+                self.store.record_issue_cooldown(project.repository, now + rate_delay)
             if self.store.issue_job_current(job) and job.attempts + 1 < MAX_ATTEMPTS:
-                delay = 15 * (job.attempts + 1)
-                if isinstance(error, GitHubRetry):
-                    rate_delay = error.retry_after
-                    if rate_delay is None:
-                        rate_delay = 60 * 2**job.attempts
-                    delay = max(delay, rate_delay)
-                self.store.defer_issue_job(job, self.now() + delay)
+                delay = max(15 * (job.attempts + 1), rate_delay)
+                self.store.defer_issue_job(job, now + delay)
             else:
                 await self.finish(run, project, problem=str(error))
         else:
@@ -502,12 +508,20 @@ class IssueSync:
             return False
 
         self.check_job(job, snapshot.project)
-        await self.update_comment(run, snapshot, change, issue.number)
+        comment_error = None
+        try:
+            await self.update_comment(run, snapshot, change, issue.number)
+        except (SnapshotChanged, GitHubRetry):
+            raise
+        except ServiceError as error:
+            comment_error = error
         if owners and issue.state == "open" and change.task.status != "open":
             reason: Literal["completed", "not_planned"] = (
                 "completed" if change.task.status == "completed" else "not_planned"
             )
             await self.close_owned(run, snapshot, issue.number, link.key, reason)
+        if comment_error is not None:
+            raise comment_error
         return True
 
     async def create(self, run: IssueRun, snapshot: Snapshot, change: TaskChange) -> Issue:

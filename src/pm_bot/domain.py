@@ -109,6 +109,24 @@ class EditPlan(BaseModel):
     files: list[FileEdit]
 
 
+class ReviewPart(BaseModel):
+    ids: list[int]
+    context_limit: int = CONTEXT_MESSAGES
+    previous_id: int | None = None
+    attempts: int = 0
+    ready_at: int = 0
+
+
+class ReviewWork(BaseModel):
+    binding_id: str
+    manual: bool
+    parts: list[ReviewPart]
+    made_proposal: bool = False
+    had_proposal: bool = False
+    too_large: int = 0
+    problem: str = ""
+
+
 class Operation(BaseModel):
     id: str
     chat_id: int

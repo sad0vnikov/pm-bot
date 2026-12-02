@@ -213,7 +213,7 @@ def test_replanned_commit_gets_a_later_attempt_sequence(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("head", ["recovered-sha", "newer-sha"])
-def test_legacy_recovery_schedules_issue_sync_only_for_tip(tmp_path: Path, head: str) -> None:
+def test_legacy_recovery_schedules_first_issue_sync(tmp_path: Path, head: str) -> None:
     database = tmp_path / "bot.sqlite3"
     store = Store(database)
     project = Project("p", "org/repo", "docs", ())
@@ -227,8 +227,26 @@ def test_legacy_recovery_schedules_issue_sync_only_for_tip(tmp_path: Path, head:
     store.save_committed(recovered, project, 200, recovery_head=head)
     assert store.operation(recovered.id) == recovered
     job = store.due_issue_job(200)
-    if head == "recovered-sha":
-        assert job is not None and job.id == recovered.id
-    else:
-        assert job is None
+    assert job is not None and job.id == recovered.id
+    store.close()
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_legacy_ancestor_does_not_replace_newer_bot_sync(tmp_path: Path, finished: bool) -> None:
+    store = Store(tmp_path / "bot.sqlite3")
+    project = Project("p", "org/repo", "docs", ())
+    assert store.create_project(project.slug, project.repository, project.branch)
+    recovered = committed("legacy").model_copy(update={"commit": "recovered-sha"})
+    store.save(recovered.model_copy(update={"status": "uncertain", "commit": None}))
+    newer = committed("newer")
+    store.save_commit_attempt(newer.model_copy(update={"status": "committing", "commit": None}))
+    store.save_committed(newer, project, 100)
+    job = store.due_issue_job(100)
+    assert job is not None and job.id == newer.id
+    if finished:
+        store.finish_issue_job(job)
+
+    store.save_committed(recovered, project, 200, recovery_head=newer.commit)
+    assert store.operation(recovered.id) == recovered
+    assert store.due_issue_job(200) == (None if finished else job)
     store.close()
