@@ -7,8 +7,7 @@ from uuid import uuid4
 from pm_bot.domain import (
     CONTEXT_MESSAGES,
     DAY,
-    MAX_BATCH_WAIT,
-    QUIET_PERIOD,
+    DEFAULT_UPDATE_INTERVAL_MINUTES,
     Binding,
     Note,
     Operation,
@@ -59,7 +58,10 @@ CREATE INDEX IF NOT EXISTS proposal_messages_operation ON proposal_messages(oper
 
 
 class Store:
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self, path: Path, *, update_interval_minutes: int = DEFAULT_UPDATE_INTERVAL_MINUTES
+    ) -> None:
+        self.update_interval_seconds = update_interval_minutes * 60
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
@@ -158,7 +160,9 @@ class Store:
             self.db.execute(
                 """INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(chat, thread, id) DO UPDATE SET
-                   version = excluded.version, body = excluded.body, queued_at = excluded.queued_at
+                   version = excluded.version, body = excluded.body,
+                   queued_at = CASE WHEN excluded.queued_at IS NOT NULL
+                       THEN COALESCE(messages.queued_at, excluded.queued_at) END
                    WHERE messages.version != excluded.version""",
                 (
                     room.chat_id,
@@ -172,17 +176,54 @@ class Store:
                 ),
             )
 
-    def context(self, room: Room, now: int, through: int | None = None) -> list[Note]:
+    def context(
+        self,
+        room: Room,
+        now: int,
+        through: int | None = None,
+        *,
+        include_ids: list[int] | None = None,
+    ) -> list[Note]:
         rows = self.db.execute(
-            """SELECT * FROM messages WHERE chat = ? AND thread = ? AND date > ?
-               AND (? IS NULL OR id <= ?) ORDER BY id DESC LIMIT ?""",
-            (room.chat_id, room.thread_id, now - DAY, through, through, CONTEXT_MESSAGES),
+            """WITH scoped AS (
+                   SELECT * FROM messages WHERE chat = ? AND thread = ? AND date > ?
+                   AND (? IS NULL OR id <= ?)
+               ), recent AS (SELECT * FROM scoped ORDER BY id DESC LIMIT ?)
+               SELECT * FROM recent
+               UNION
+               SELECT * FROM scoped WHERE id IN (SELECT value FROM json_each(?))
+               ORDER BY id""",
+            (
+                room.chat_id,
+                room.thread_id,
+                now - DAY,
+                through,
+                through,
+                CONTEXT_MESSAGES,
+                json.dumps(include_ids or []),
+            ),
         ).fetchall()
         return [
             Note(
                 row["id"], row["body"], row["version"], row["date"], row["queued_at"], row["author"]
             )
-            for row in reversed(rows)
+            for row in rows
+        ]
+
+    def review_message_ids(self, room: Room, now: int, *, since: int | None = None) -> list[int]:
+        return [
+            int(row["id"])
+            for row in self.db.execute(
+                """SELECT id FROM messages WHERE chat = ? AND thread = ?
+                   AND date > ? AND (? OR queued_at <= ?) ORDER BY id""",
+                (
+                    room.chat_id,
+                    room.thread_id,
+                    now - DAY if since is None else since,
+                    since is not None,
+                    now,
+                ),
+            )
         ]
 
     def invalidate_source(self, room: Room, message_id: int, version: int) -> None:
@@ -210,15 +251,14 @@ class Store:
                 return True
         return False
 
-    def due_room(self, now: int, *, allow_quiet: bool = True) -> Room | None:
+    def due_room(self, now: int) -> Room | None:
         row = self.db.execute(
             """SELECT m.chat, m.thread FROM messages m
                LEFT JOIN review_retries r ON r.chat = m.chat AND r.thread = m.thread
-               WHERE m.queued_at IS NOT NULL AND COALESCE(r.ready_at, 0) <= ?
+               WHERE m.queued_at <= ? AND COALESCE(r.ready_at, 0) <= ?
                GROUP BY m.chat, m.thread
-               HAVING min(m.queued_at) + ? <= ? OR (? AND max(m.queued_at) + ? <= ?)
                ORDER BY min(m.queued_at) LIMIT 1""",
-            (now, MAX_BATCH_WAIT, now, allow_quiet, QUIET_PERIOD, now),
+            (now - self.update_interval_seconds, now),
         ).fetchone()
         return Room(row["chat"], row["thread"]) if row else None
 
@@ -233,35 +273,47 @@ class Store:
             ).fetchone()
         return int(row["attempts"])
 
-    def consume_batch(self, room: Room, through: int) -> None:
+    def complete_review(
+        self, room: Room, through: int, proposal: Operation | None, *, since: int | None = None
+    ) -> None:
         with self.db:
+            if proposal is not None:
+                self._save_operation(proposal)
             self.db.execute(
                 "UPDATE messages SET queued_at = NULL "
-                "WHERE chat = ? AND thread = ? AND queued_at <= ?",
-                (room.chat_id, room.thread_id, through),
+                "WHERE chat = ? AND thread = ? AND queued_at <= ? AND (? IS NULL OR date > ?)",
+                (room.chat_id, room.thread_id, through, since, since),
             )
 
             self.db.execute(
-                "DELETE FROM review_retries WHERE chat = ? AND thread = ?",
+                """DELETE FROM review_retries WHERE chat = ? AND thread = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.chat = review_retries.chat AND m.thread = review_retries.thread
+                       AND m.queued_at IS NOT NULL
+                   )""",
                 (room.chat_id, room.thread_id),
             )
 
     def save(self, op: Operation) -> None:
         with self.db:
-            self.db.execute(
-                """INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id)
-                   DO UPDATE SET status = excluded.status, next_at = excluded.next_at,
-                   payload = excluded.payload""",
-                (
-                    op.id,
-                    op.chat_id,
-                    op.thread_id,
-                    op.created_at,
-                    op.status,
-                    op.next_at,
-                    op.model_dump_json(),
-                ),
-            )
+            self._save_operation(op)
+
+    def _save_operation(self, op: Operation) -> None:
+        self.db.execute(
+            """INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id)
+               DO UPDATE SET status = excluded.status, next_at = excluded.next_at,
+               payload = excluded.payload""",
+            (
+                op.id,
+                op.chat_id,
+                op.thread_id,
+                op.created_at,
+                op.status,
+                op.next_at,
+                op.model_dump_json(),
+            ),
+        )
 
     def operation(self, op_id: str) -> Operation | None:
         row = self.db.execute("SELECT payload FROM operations WHERE id = ?", (op_id,)).fetchone()

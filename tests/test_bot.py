@@ -271,7 +271,7 @@ class Scenario:
 
     async def decision(self, room: Room = ALPHA) -> str:
         await self.say(room, "решили: срок — пятница")
-        self.time += 60
+        self.time += self.store.update_interval_seconds
         assert self.store.due_room(self.time) == room
         await self.bot.review(room)
         return await self.due()
@@ -350,9 +350,10 @@ async def test_proactive_approval_rejection_and_chat_scope(scenario: Scenario) -
     s = scenario
     await s.setup_chats()
     await s.say(ALPHA, "Может, пятница?")
-    s.time += 59
+    s.time += 3599
     assert s.store.due_room(s.time) is None
     s.time += 1
+    assert s.store.due_room(s.time) == ALPHA
     await s.bot.review(ALPHA)
     assert s.store.due_operation(s.time) is None
 
@@ -370,6 +371,69 @@ async def test_proactive_approval_rejection_and_chat_scope(scenario: Scenario) -
     assert len(s.telegram.messages) == message_count
     await s.say(ALPHA, f"/approve {proposal}")
     assert len(s.github.commits) == 1
+
+
+async def test_hourly_batch_and_approval_after_newer_proposal(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    await s.say(ALPHA, "решили: срок — пятница")
+    for i in range(120):
+        s.time += 20
+        await s.say(ALPHA, f"Деталь обсуждения {i}")
+        assert s.store.due_room(s.time) is None
+    s.time += 1200
+    assert s.store.due_room(s.time) == ALPHA
+    await s.bot.review(ALPHA)
+    first = await s.due()
+    first_message = s.telegram.last_document_id
+    assert len(s.telegram.documents) == 1
+    assert len(s.editor.calls) == 1
+    assert len(s.editor.calls[0][2]) == 121
+    assert s.store.due_room(s.time) is None
+
+    s.time += 3600
+    assert await s.decision() != first
+    s.store.prune(s.time)
+    assert await s.click(ALPHA, first_message, f"approve:{first}") == ""
+    assert [operation for _, operation, _ in s.github.commits] == [first]
+
+
+async def test_manual_review_uses_recent_messages_and_requires_approval(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    old = await s.say(ALPHA, "Сообщение из предыдущего часа")
+    s.time += 3601
+    await s.say(Room(ALPHA.chat_id, 13), "Сообщение из другой темы")
+    discussion = ["решили: срок — пятница", *(f"Деталь обсуждения {i}" for i in range(120))]
+    for text in discussion:
+        await s.say(ALPHA, text)
+
+    await s.say(ALPHA, "/review@docsbot")
+    proposal = await s.due()
+    assert not s.github.commits
+    assert s.telegram.documents[-1][:2] == (ALPHA, f"{proposal}.diff")
+    assert s.editor.calls == [("proactive", "", discussion)]
+    assert s.store.review_message_ids(ALPHA, s.time) == [old.update_id]
+
+    await s.say(ALPHA, "/review")
+    assert "уже подготовлено" in s.telegram.messages[-1][1]
+    assert len(s.editor.calls) == 1
+    assert s.store.due_operation(s.time) is None
+
+    assert await s.click(ALPHA, s.telegram.last_document_id, f"approve:{proposal}") == ""
+    assert [operation for _, operation, _ in s.github.commits] == [proposal]
+
+
+async def test_manual_review_reports_when_there_are_no_changes(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    await s.say(ALPHA, "/review")
+    assert "сообщений для разбора" in s.telegram.messages[-1][1]
+    await s.say(ALPHA, "Может, пятница?")
+    await s.say(ALPHA, "/review")
+    assert "не нашла правок" in s.telegram.messages[-1][1]
+    assert s.store.due_operation(s.time) is None
+    assert s.store.review_message_ids(ALPHA, s.time) == []
 
 
 async def test_approval_reply_uses_the_replied_proposal_in_the_same_topic(

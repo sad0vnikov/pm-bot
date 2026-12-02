@@ -207,6 +207,7 @@ class Bot:
                 await self.tell(
                     room,
                     "В группе используйте /update для правки документов. "
+                    "Команда /review проверяет недавнюю переписку и предлагает правку. "
                     "Оператор настраивает проект командами /project_create, "
                     "/project_file_add и /project_file_remove.",
                 )
@@ -227,6 +228,7 @@ class Bot:
             await self.tell(
                 room,
                 "Используйте /update <правка> или ответьте на сообщение командой /update. "
+                "Команда /review проверяет недавнюю переписку в этой теме. "
                 "Нажмите ✅, чтобы принять предложение, или ❌, чтобы отклонить. "
                 "Также можно ответить /approve на сообщение с .diff "
                 "или отправить /approve <id> либо /reject <id>.",
@@ -234,8 +236,15 @@ class Bot:
             return
         binding = self.store.binding(room)
         if binding is None:
-            if command in {"update", *PROPOSAL_COMMANDS} and not edited:
+            if command in {"update", "review", *PROPOSAL_COMMANDS} and not edited:
                 raise UserError("Этот чат ещё не привязан к проекту.")
+            return
+        if command == "review" and not edited:
+            if args:
+                raise UserError("Используйте /review без параметров.")
+            if not binding.project.paths:
+                raise UserError("Добавьте разрешённые Markdown-файлы в настройки проекта.")
+            await self.review(room, manual=True)
             return
         if command in PROPOSAL_COMMANDS and not edited:
             reply = message.reply_to_message
@@ -334,28 +343,46 @@ class Bot:
             self.store.save(op)
             await self.advance(op, binding)
 
-    async def review(self, room: Room) -> None:
+    async def review(self, room: Room, *, manual: bool = False) -> None:
         now = self.now()
         binding = self.store.binding(room)
-        notes = self.store.context(room, now)
-        triggers = [note for note in notes if note.queued_at is not None]
-        if binding and binding.project.paths and triggers:
-            fingerprint = ",".join(f"{note.message_id}:{note.version}" for note in triggers)
+        since = now - self.store.update_interval_seconds if manual else None
+        trigger_ids = self.store.review_message_ids(room, now, since=since)
+        if manual and not trigger_ids:
+            await self.tell(room, "За этот интервал я не получила сообщений для разбора.")
+            return
+        proposal = existing = None
+        if binding and binding.project.paths and trigger_ids:
+            notes = self.store.context(room, now, through=max(trigger_ids), include_ids=trigger_ids)
+            pending_ids = set(trigger_ids)
+            fingerprint = ",".join(
+                f"{note.message_id}:{note.version}"
+                for note in notes
+                if note.message_id in pending_ids
+            )
             op_id = operation_id(binding.id, "proactive", room.thread_id, fingerprint)
+            existing = self.store.operation(op_id)
             try:
-                if self.store.operation(op_id) is None:
-                    op = await self.prepare(
-                        binding, op_id, "proactive", [note.message_id for note in triggers]
+                if existing is None:
+                    proposal = await self.prepare(
+                        binding, op_id, "proactive", trigger_ids, notes=notes
                     )
-                    if op:
-                        self.store.save(op)
             except UserError:
+                if manual:
+                    raise
                 log.info("Proactive change did not pass validation")
             except ServiceError:
+                if manual:
+                    raise
                 if self.store.defer_review(room, now) < MAX_ATTEMPTS:
                     return
                 log.warning("Proactive review failed after %s attempts", MAX_ATTEMPTS)
-        self.store.consume_batch(room, now)
+        self.store.complete_review(room, now, proposal, since=since)
+        if manual and proposal is None:
+            if existing is not None:
+                await self.tell(room, "По этой переписке уже подготовлено предложение.")
+            else:
+                await self.tell(room, "В недавней переписке я не нашла правок для документов.")
 
     async def prepare(
         self,
@@ -364,13 +391,18 @@ class Bot:
         kind: Literal["explicit", "proactive"],
         trigger_ids: list[int],
         revisions: int = 0,
+        *,
+        notes: list[Note] | None = None,
     ) -> Operation | None:
         room, project = binding.room, binding.project
         if not project.paths:
             if kind == "explicit":
                 await self.tell(room, "Добавьте разрешённые Markdown-файлы в настройки проекта.")
             return None
-        notes = self.store.context(room, self.now(), through=max(trigger_ids))
+        if notes is None:
+            notes = self.store.context(
+                room, self.now(), through=max(trigger_ids), include_ids=trigger_ids
+            )
         by_id = {note.message_id: note for note in notes}
         if kind == "explicit" and trigger_ids[0] not in by_id:
             return None

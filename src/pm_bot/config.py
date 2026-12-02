@@ -2,8 +2,10 @@ import base64
 import re
 from pathlib import Path
 
-from pydantic import PositiveInt, SecretStr, field_validator
+from pydantic import Field, PositiveInt, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from pm_bot.domain import DAY, DEFAULT_UPDATE_INTERVAL_MINUTES
 
 
 class Settings(BaseSettings):
@@ -18,6 +20,9 @@ class Settings(BaseSettings):
     project_operator_id: PositiveInt
     bind_admin_username: str = ""
     pm_bot_database: Path = Path("bot.sqlite3")
+    pm_bot_update_interval_minutes: int = Field(
+        default=DEFAULT_UPDATE_INTERVAL_MINUTES, gt=0, lt=DAY // 60
+    )
 
     @field_validator("bind_admin_username")
     @classmethod

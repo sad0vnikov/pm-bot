@@ -61,8 +61,7 @@ async def process(store: Store, bot: Bot) -> None:
         if operation:
             await bot.resume(operation)
 
-        # An update already queued for this room may extend the quiet period.
-        room = store.due_room(now, allow_quiet=store.next_update() is None)
+        room = store.due_room(now)
         if room:
             await bot.review(room)
         if not (item or operation or room):
@@ -78,7 +77,7 @@ def stop(*tasks: asyncio.Task[None]) -> None:
 
 async def run(settings: Settings, key: bytes) -> None:
     database = settings.pm_bot_database
-    store = Store(database)
+    store = Store(database, update_interval_minutes=settings.pm_bot_update_interval_minutes)
     try:
         async with (
             httpx.AsyncClient(timeout=15) as web,
