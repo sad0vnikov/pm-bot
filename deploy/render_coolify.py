@@ -80,6 +80,7 @@ def compose() -> str:
         "    environment:\n"
         f"{variables}"
         f"      BIND_ADMIN_USERNAME: {dollar}{{BIND_ADMIN_USERNAME:-}}\n"
+        f"      PM_BOT_UPDATE_INTERVAL_MINUTES: {dollar}{{PM_BOT_UPDATE_INTERVAL_MINUTES:-60}}\n"
         "      PM_BOT_DATABASE: /data/bot.sqlite3\n"
         "    volumes:\n"
         "      - state:/data\n"

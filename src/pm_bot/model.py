@@ -2,7 +2,8 @@ import json
 from typing import Any, TypeVar
 
 from openai import APIError, AsyncOpenAI
-from pydantic import BaseModel, ValidationError
+from openai.types.responses import Response
+from pydantic import BaseModel
 
 from pm_bot.domain import Decision, EditPlan, Note, ServiceError
 
@@ -50,6 +51,10 @@ def notes_payload(notes: list[Note]) -> list[dict[str, Any]]:
     ]
 
 
+class EditorContextTooLarge(ServiceError):
+    """The selected documents or messages exceed the model's context window."""
+
+
 class OpenAIEditor:
     def __init__(self, client: AsyncOpenAI, model: str) -> None:
         self.client = client
@@ -57,19 +62,40 @@ class OpenAIEditor:
 
     async def _parse(self, schema: type[T], instructions: str, data: dict[str, Any]) -> T:
         try:
-            response = await self.client.responses.parse(
+            # Inspect the status before parsing. An incomplete response can contain partial JSON.
+            response = await self.client.responses.create(
                 model=self.model,
                 instructions=instructions,
                 input=json.dumps(data, ensure_ascii=False),
-                text_format=schema,
+                text={
+                    "format": {
+                        "type": "json_schema",
+                        "name": schema.__name__,
+                        "schema": schema.model_json_schema(),
+                        "strict": True,
+                    }
+                },
                 store=False,
             )
-            result = response.output_parsed
-        except (APIError, ValidationError, ValueError):
+            if not isinstance(response, Response):
+                raise ServiceError("OpenAI: получен неожиданный ответ.")
+            if (
+                response.status == "incomplete"
+                and response.incomplete_details is not None
+                and response.incomplete_details.reason == "max_output_tokens"
+            ):
+                raise EditorContextTooLarge("План правки превышает лимит ответа модели.")
+            if response.status == "completed" and (output := response.output_text):
+                return schema.model_validate_json(output)
+        except APIError as error:
+            if error.code == "context_length_exceeded":
+                raise EditorContextTooLarge(
+                    "Переписка и документы превышают окно модели."
+                ) from None
             raise ServiceError("OpenAI: запрос не выполнен или ответ не прошёл проверку.") from None
-        if response.status != "completed" or result is None:
-            raise ServiceError("OpenAI: модель не вернула полный план правки.")
-        return result
+        except (AttributeError, TypeError, ValueError):
+            raise ServiceError("OpenAI: запрос не выполнен или ответ не прошёл проверку.") from None
+        raise ServiceError("OpenAI: модель не вернула полный план правки.")
 
     async def classify(
         self,

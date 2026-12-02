@@ -20,6 +20,8 @@ from pm_bot.domain import (
     Operation,
     OutcomeUnknown,
     Project,
+    ReviewPart,
+    ReviewWork,
     Room,
     ServiceError,
     UserError,
@@ -27,10 +29,11 @@ from pm_bot.domain import (
     validate_path,
 )
 from pm_bot.github import CommitLookup, branch_name, repository_name
+from pm_bot.model import EditorContextTooLarge
 from pm_bot.telegram import CallbackQuery, Message, RepliedMessage, Update
 
 log = logging.getLogger(__name__)
-ADMIN_COMMANDS = {"project_create", "project_file_add", "project_file_remove"}
+ADMIN_COMMANDS = {"project_create", "project_file_add", "project_file_remove", "project_issues"}
 PROPOSAL_COMMANDS = {"approve", "reject", "resend"}
 MAX_ATTEMPTS = 3
 SUMMARY = "@summary"
@@ -207,8 +210,9 @@ class Bot:
                 await self.tell(
                     room,
                     "В группе используйте /update для правки документов. "
+                    "Команда /review проверяет недавнюю переписку и предлагает правку. "
                     "Оператор настраивает проект командами /project_create, "
-                    "/project_file_add и /project_file_remove.",
+                    "/project_file_add, /project_file_remove и /project_issues.",
                 )
             elif command in ADMIN_COMMANDS:
                 if sender.id != self.project_operator_id:
@@ -227,6 +231,7 @@ class Bot:
             await self.tell(
                 room,
                 "Используйте /update <правка> или ответьте на сообщение командой /update. "
+                "Команда /review проверяет недавнюю переписку в этой теме. "
                 "Нажмите ✅, чтобы принять предложение, или ❌, чтобы отклонить. "
                 "Также можно ответить /approve на сообщение с .diff "
                 "или отправить /approve <id> либо /reject <id>.",
@@ -234,8 +239,15 @@ class Bot:
             return
         binding = self.store.binding(room)
         if binding is None:
-            if command in {"update", *PROPOSAL_COMMANDS} and not edited:
+            if command in {"update", "review", *PROPOSAL_COMMANDS} and not edited:
                 raise UserError("Этот чат ещё не привязан к проекту.")
+            return
+        if command == "review" and not edited:
+            if args:
+                raise UserError("Используйте /review без параметров.")
+            if not binding.project.paths:
+                raise UserError("Добавьте разрешённые Markdown-файлы в настройки проекта.")
+            await self.review(room, manual=True)
             return
         if command in PROPOSAL_COMMANDS and not edited:
             reply = message.reply_to_message
@@ -298,6 +310,21 @@ class Bot:
             self.store.create_project(slug, repository, branch)
             await self.tell(room, f"Проект {slug} создан. Добавьте файлы через /project_file_add.")
             return
+        if command == "project_issues":
+            if len(parts) not in {1, 2} or (len(parts) == 2 and parts[1] not in {"on", "off"}):
+                raise UserError("Используйте /project_issues <проект> [on|off].")
+            project = self.store.project(parts[0])
+            if project is None:
+                raise UserError("Проект с таким именем не найден.")
+            enabled = project.issues_enabled
+            if len(parts) == 2:
+                enabled = parts[1] == "on"
+                self.store.set_issues_enabled(project.slug, enabled)
+            status = "включена" if enabled else "выключена"
+            await self.tell(
+                room, f"Синхронизация GitHub Issues для проекта {project.slug} {status}."
+            )
+            return
         if len(parts) != 2:
             raise UserError(f"/{command} <проект> <путь к .md>")
         slug, path = parts
@@ -334,28 +361,145 @@ class Bot:
             self.store.save(op)
             await self.advance(op, binding)
 
-    async def review(self, room: Room) -> None:
+    async def review(self, room: Room, *, manual: bool = False) -> None:
         now = self.now()
         binding = self.store.binding(room)
-        notes = self.store.context(room, now)
-        triggers = [note for note in notes if note.queued_at is not None]
-        if binding and binding.project.paths and triggers:
-            fingerprint = ",".join(f"{note.message_id}:{note.version}" for note in triggers)
-            op_id = operation_id(binding.id, "proactive", room.thread_id, fingerprint)
-            try:
-                if self.store.operation(op_id) is None:
-                    op = await self.prepare(
-                        binding, op_id, "proactive", [note.message_id for note in triggers]
-                    )
-                    if op:
-                        self.store.save(op)
-            except UserError:
-                log.info("Proactive change did not pass validation")
-            except ServiceError:
-                if self.store.defer_review(room, now) < MAX_ATTEMPTS:
-                    return
-                log.warning("Proactive review failed after %s attempts", MAX_ATTEMPTS)
-        self.store.consume_batch(room, now)
+        work = self.store.review_work(room)
+        if work and (binding is None or work.binding_id != binding.id):
+            self.store.save_review_step(room, None)
+            work = None
+        if not binding or not binding.project.paths:
+            queued = self.store.review_message_ids(room, now, include_paused=False)
+            self.store.save_review_step(room, None, consumed=queued)
+            return
+        if work and manual:
+            await self.tell(room, "Разбор переписки уже идёт.")
+            return
+        if work is None:
+            since = now - self.store.update_interval_seconds if manual else None
+            ids = self.store.review_message_ids(room, now, since=since, include_paused=manual)
+            if not ids:
+                if manual:
+                    await self.tell(room, "За этот интервал я не получила сообщений для разбора.")
+                return
+            work = ReviewWork(
+                binding_id=binding.id, manual=manual, parts=[ReviewPart(ids=ids, ready_at=now)]
+            )
+            self.store.save_review_step(room, work)
+
+        index = next((i for i, part in enumerate(work.parts) if part.ready_at <= now), None)
+        if index is None:
+            return
+        part = work.parts.pop(index)
+        await self.review_part(binding, work, part, index, now)
+        if not work.parts:
+            await self.report_review(room, work)
+
+    async def review_part(
+        self, binding: Binding, work: ReviewWork, part: ReviewPart, index: int, now: int
+    ) -> None:
+        room = binding.room
+        ids = set(part.ids)
+        include_ids = part.ids if part.previous_id is None else [part.previous_id, *part.ids]
+        notes = self.store.context(room, now, through=part.ids[-1], include_ids=include_ids)
+        triggers = [
+            note
+            for note in notes
+            if note.message_id in ids and (work.manual or note.queued_at is not None)
+        ]
+        if not triggers:
+            self.store.save_review_step(room, work)
+            return
+        part.ids = [note.message_id for note in triggers]
+        required_ids = set(part.ids)
+        if part.previous_id is not None:
+            required_ids.add(part.previous_id)
+        context_ids = [note.message_id for note in notes if note.message_id not in required_ids]
+        extra_ids = context_ids[max(0, len(context_ids) - part.context_limit) :]
+        kept_ids = required_ids | set(extra_ids)
+        notes = [note for note in notes if note.message_id in kept_ids]
+
+        try:
+            proposal, existing = await self.prepare_review(binding, part.ids, notes)
+        except EditorContextTooLarge:
+            if extra_ids:
+                part.context_limit = len(extra_ids) // 2
+                work.parts.insert(index, part)
+            elif len(part.ids) > 1:
+                self.split_review_part(work, part, index)
+            elif any(note.message_id == part.previous_id for note in notes):
+                part.previous_id = None
+                work.parts.insert(index, part)
+            else:
+                work.too_large += 1
+                self.store.save_review_step(room, work, paused=triggers)
+                return
+            self.store.save_review_step(room, work)
+        except UserError as error:
+            if len(part.ids) > 1:
+                self.split_review_part(work, part, index)
+                self.store.save_review_step(room, work)
+            else:
+                self.retry_review_part(room, work, part, triggers, error)
+        except ServiceError as error:
+            self.retry_review_part(room, work, part, triggers, error)
+        else:
+            work.made_proposal |= proposal is not None
+            work.had_proposal |= existing
+            self.store.save_review_step(room, work, proposal=proposal, consumed=part.ids)
+
+    @staticmethod
+    def split_review_part(work: ReviewWork, part: ReviewPart, index: int) -> None:
+        middle = len(part.ids) // 2
+        left, right = part.ids[:middle], part.ids[middle:]
+        work.parts[index:index] = [
+            ReviewPart(
+                ids=left, context_limit=0, previous_id=part.previous_id, ready_at=part.ready_at
+            ),
+            ReviewPart(ids=right, context_limit=0, previous_id=left[-1], ready_at=part.ready_at),
+        ]
+
+    def retry_review_part(
+        self,
+        room: Room,
+        work: ReviewWork,
+        part: ReviewPart,
+        triggers: list[Note],
+        error: UserError | ServiceError,
+    ) -> None:
+        part.attempts += 1
+        if part.attempts < MAX_ATTEMPTS:
+            part.ready_at = self.now() + 60
+            work.parts.append(part)
+            self.store.save_review_step(room, work)
+        else:
+            work.problem = work.problem or str(error)
+            self.store.save_review_step(room, work, paused=triggers)
+
+    async def report_review(self, room: Room, work: ReviewWork) -> None:
+        if work.problem:
+            await self.tell(room, work.problem)
+        if work.too_large:
+            await self.tell(
+                room, f"Лимит контекста модели помешал разобрать сообщения — {work.too_large}."
+            )
+        if work.manual and not (work.made_proposal or work.problem or work.too_large):
+            if work.had_proposal:
+                await self.tell(room, "По этой переписке уже подготовлено предложение.")
+            else:
+                await self.tell(room, "В недавней переписке я не нашла правок для документов.")
+
+    async def prepare_review(
+        self, binding: Binding, trigger_ids: list[int], notes: list[Note]
+    ) -> tuple[Operation | None, bool]:
+        pending_ids = set(trigger_ids)
+        fingerprint = ",".join(
+            f"{note.message_id}:{note.version}" for note in notes if note.message_id in pending_ids
+        )
+        op_id = operation_id(binding.id, "proactive", binding.room.thread_id, fingerprint)
+        if self.store.operation(op_id) is not None:
+            return None, True
+        return await self.prepare(binding, op_id, "proactive", trigger_ids, notes=notes), False
 
     async def prepare(
         self,
@@ -364,13 +508,18 @@ class Bot:
         kind: Literal["explicit", "proactive"],
         trigger_ids: list[int],
         revisions: int = 0,
+        *,
+        notes: list[Note] | None = None,
     ) -> Operation | None:
         room, project = binding.room, binding.project
         if not project.paths:
             if kind == "explicit":
                 await self.tell(room, "Добавьте разрешённые Markdown-файлы в настройки проекта.")
             return None
-        notes = self.store.context(room, self.now(), through=max(trigger_ids))
+        if notes is None:
+            notes = self.store.context(
+                room, self.now(), through=max(trigger_ids), include_ids=trigger_ids
+            )
         by_id = {note.message_id: note for note in notes}
         if kind == "explicit" and trigger_ids[0] not in by_id:
             return None
@@ -573,7 +722,9 @@ class Bot:
                     if contents != op.changes:
                         await self.uncertain(op)
                     else:
-                        await self.record_commit(op, project, lookup.commit)
+                        await self.record_commit(
+                            op, project, lookup.commit, recovery_head=lookup.head
+                        )
                     return
             except (ServiceError, UserError):
                 await self.defer_recovery(op)
@@ -587,7 +738,7 @@ class Bot:
 
         op.attempts += 1
         op.next_at = self.now() + 10 * op.attempts
-        self.store.save(op)
+        self.store.save_commit_attempt(op)
         try:
             sha = await self.documents.commit(project, op.base, op.id, op.changes)
         except Conflict:
@@ -630,7 +781,7 @@ class Bot:
             for path, text in contents.items()
         ):
             return False
-        await self.record_commit(op, project, lookup.commit)
+        await self.record_commit(op, project, lookup.commit, recovery_head=lookup.head)
         return True
 
     async def mark_conflict(self, op: Operation, binding: Binding) -> None:
@@ -652,9 +803,7 @@ class Bot:
         try:
             replacement = self.store.operation(replacement_id) if replacement_id != op.id else None
             if replacement is None:
-                replacement = await self.prepare(
-                    binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1
-                )
+                replacement = await self.prepare_replacement(binding, replacement_id, op)
             if replacement:
                 self.store.save(replacement)
             if replacement is None or replacement_id != op.id:
@@ -670,12 +819,37 @@ class Bot:
             self.close(op)
             await self.tell(op.room, str(error))
 
-    async def record_commit(self, op: Operation, project: Project, sha: str) -> None:
+    async def prepare_replacement(
+        self, binding: Binding, replacement_id: str, op: Operation
+    ) -> Operation | None:
+        if op.kind != "proactive":
+            return await self.prepare(
+                binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1
+            )
+        required_ids = set(op.trigger_ids) | op.sources.keys()
+        notes = self.store.context(
+            op.room, self.now(), through=max(op.trigger_ids), include_ids=sorted(required_ids)
+        )
+        try:
+            return await self.prepare(
+                binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1, notes=notes
+            )
+        except EditorContextTooLarge:
+            selected = [note for note in notes if note.message_id in required_ids]
+            if len(selected) == len(notes):
+                raise
+            return await self.prepare(
+                binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1, notes=selected
+            )
+
+    async def record_commit(
+        self, op: Operation, project: Project, sha: str, *, recovery_head: str | None = None
+    ) -> None:
         op.status = "committed"
         op.commit = sha
         op.changes = {}
         op.next_at = self.now()
-        self.store.save(op)
+        self.store.save_committed(op, project, self.now(), recovery_head=recovery_head)
         await self.notify_commit(op, project)
 
     async def publish_status(self, op: Operation, text: str) -> None:

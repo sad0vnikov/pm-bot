@@ -5,8 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 DAY = 24 * 60 * 60
-QUIET_PERIOD = 60
-MAX_BATCH_WAIT = 300
+DEFAULT_UPDATE_INTERVAL_MINUTES = 60
 CONTEXT_MESSAGES = 30
 MAX_DOCUMENT_BYTES = 64 * 1024
 MAX_EDIT_BYTES = 192 * 1024
@@ -40,6 +39,26 @@ class Project:
     repository: str
     branch: str
     paths: tuple[str, ...]
+    issues_enabled: bool = True
+
+
+@dataclass(frozen=True)
+class Issue:
+    number: int
+    title: str
+    body: str
+    state: Literal["open", "closed"]
+    url: str
+    author: str = ""
+    app_id: int | None = None
+
+
+@dataclass(frozen=True)
+class IssueComment:
+    id: int
+    body: str
+    author: str
+    app_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +107,24 @@ class EditPlan(BaseModel):
 
     explanation: str
     files: list[FileEdit]
+
+
+class ReviewPart(BaseModel):
+    ids: list[int]
+    context_limit: int = CONTEXT_MESSAGES
+    previous_id: int | None = None
+    attempts: int = 0
+    ready_at: int = 0
+
+
+class ReviewWork(BaseModel):
+    binding_id: str
+    manual: bool
+    parts: list[ReviewPart]
+    made_proposal: bool = False
+    had_proposal: bool = False
+    too_large: int = 0
+    problem: str = ""
 
 
 class Operation(BaseModel):

@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -7,12 +8,12 @@ from uuid import uuid4
 from pm_bot.domain import (
     CONTEXT_MESSAGES,
     DAY,
-    MAX_BATCH_WAIT,
-    QUIET_PERIOD,
+    DEFAULT_UPDATE_INTERVAL_MINUTES,
     Binding,
     Note,
     Operation,
     Project,
+    ReviewWork,
     Room,
 )
 
@@ -20,7 +21,8 @@ SCHEMA = """
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS projects (
-    slug TEXT PRIMARY KEY, repository TEXT NOT NULL, branch TEXT NOT NULL
+    slug TEXT PRIMARY KEY, repository TEXT NOT NULL, branch TEXT NOT NULL,
+    issues_enabled INTEGER NOT NULL DEFAULT 1 CHECK (issues_enabled IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS files (
     slug TEXT REFERENCES projects(slug), path TEXT NOT NULL, PRIMARY KEY (slug, path)
@@ -40,29 +42,104 @@ CREATE TABLE IF NOT EXISTS messages (
     PRIMARY KEY (chat, thread, id)
 );
 CREATE INDEX IF NOT EXISTS messages_queue ON messages(queued_at) WHERE queued_at IS NOT NULL;
-CREATE TABLE IF NOT EXISTS review_retries (
+CREATE TABLE IF NOT EXISTS review_work (
     chat INTEGER NOT NULL, thread INTEGER NOT NULL, ready_at INTEGER NOT NULL,
-    attempts INTEGER NOT NULL, PRIMARY KEY (chat, thread)
+    payload TEXT NOT NULL, PRIMARY KEY (chat, thread)
+);
+CREATE TABLE IF NOT EXISTS review_paused (
+    chat INTEGER NOT NULL, thread INTEGER NOT NULL, id INTEGER NOT NULL, version INTEGER NOT NULL,
+    PRIMARY KEY (chat, thread, id),
+    FOREIGN KEY (chat, thread, id) REFERENCES messages ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS operations (
     id TEXT PRIMARY KEY, chat INTEGER NOT NULL, thread INTEGER NOT NULL,
     created_at INTEGER NOT NULL, status TEXT NOT NULL, next_at INTEGER, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS operations_due ON operations(next_at) WHERE next_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS issue_commit_attempts (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT NOT NULL UNIQUE REFERENCES operations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS issue_commit_watermarks (
+    project_slug TEXT PRIMARY KEY REFERENCES projects(slug),
+    sequence INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS proposal_messages (
     chat INTEGER NOT NULL, thread INTEGER NOT NULL, message_id INTEGER NOT NULL,
     operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
     PRIMARY KEY (chat, thread, message_id)
 );
 CREATE INDEX IF NOT EXISTS proposal_messages_operation ON proposal_messages(operation_id);
+CREATE TABLE IF NOT EXISTS issue_jobs (
+    project_slug TEXT PRIMARY KEY REFERENCES projects(slug),
+    id TEXT NOT NULL UNIQUE,
+    chat INTEGER NOT NULL,
+    thread INTEGER NOT NULL,
+    binding_id TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    next_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS issue_jobs_due ON issue_jobs(next_at);
+CREATE TABLE IF NOT EXISTS issue_cooldowns (
+    repository TEXT PRIMARY KEY COLLATE NOCASE, ready_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS issue_job_changes (
+    job_id TEXT NOT NULL REFERENCES issue_jobs(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('created', 'updated', 'closed')),
+    issue_number INTEGER NOT NULL,
+    PRIMARY KEY (job_id, kind, issue_number)
+);
+CREATE TABLE IF NOT EXISTS issue_links (
+    project_slug TEXT NOT NULL REFERENCES projects(slug),
+    key TEXT NOT NULL,
+    issue_number INTEGER,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    comment_id INTEGER,
+    comment_pending INTEGER NOT NULL DEFAULT 0 CHECK (comment_pending IN (0, 1)),
+    PRIMARY KEY (project_slug, key)
+);
 """
 
 
+@dataclass(frozen=True)
+class IssueJob:
+    id: str
+    project_slug: str
+    room: Room
+    binding_id: str
+    attempts: int
+    created_at: int
+
+
+@dataclass(frozen=True)
+class IssueLink:
+    project_slug: str
+    key: str
+    issue_number: int | None
+    title: str
+    summary: str
+    comment_id: int | None
+    comment_pending: bool = False
+
+
 class Store:
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self, path: Path, *, update_interval_minutes: int = DEFAULT_UPDATE_INTERVAL_MINUTES
+    ) -> None:
+        self.update_interval_seconds = update_interval_minutes * 60
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        if not any(
+            row["name"] == "issues_enabled"
+            for row in self.db.execute("PRAGMA table_info(projects)")
+        ):
+            self.db.execute(
+                "ALTER TABLE projects ADD COLUMN issues_enabled INTEGER NOT NULL"
+                " DEFAULT 1 CHECK (issues_enabled IN (0, 1))"
+            )
 
     def close(self) -> None:
         self.db.close()
@@ -71,7 +148,8 @@ class Store:
         with self.db:
             return (
                 self.db.execute(
-                    "INSERT OR IGNORE INTO projects VALUES (?, ?, ?)", (slug, repository, branch)
+                    "INSERT OR IGNORE INTO projects (slug, repository, branch) VALUES (?, ?, ?)",
+                    (slug, repository, branch),
                 ).rowcount
                 == 1
             )
@@ -86,7 +164,153 @@ class Store:
                 "SELECT path FROM files WHERE slug = ? ORDER BY path", (slug,)
             )
         )
-        return Project(row["slug"], row["repository"], row["branch"], paths)
+        return Project(
+            row["slug"], row["repository"], row["branch"], paths, bool(row["issues_enabled"])
+        )
+
+    def set_issues_enabled(self, slug: str, enabled: bool) -> bool:
+        with self.db:
+            found = (
+                self.db.execute(
+                    "UPDATE projects SET issues_enabled = ? WHERE slug = ?", (enabled, slug)
+                ).rowcount
+                == 1
+            )
+            if not enabled:
+                self.db.execute("DELETE FROM issue_jobs WHERE project_slug = ?", (slug,))
+            return found
+
+    def due_issue_job(self, now: int) -> IssueJob | None:
+        row = self.db.execute(
+            """SELECT j.* FROM issue_jobs j JOIN projects p ON p.slug = j.project_slug
+               LEFT JOIN issue_cooldowns c ON c.repository = p.repository COLLATE NOCASE
+               WHERE j.next_at <= ? AND p.issues_enabled
+                 AND COALESCE(c.ready_at, 0) <= ?
+               ORDER BY j.next_at, j.id LIMIT 1""",
+            (now, now),
+        ).fetchone()
+        if row is None:
+            return None
+        return IssueJob(
+            row["id"],
+            row["project_slug"],
+            Room(row["chat"], row["thread"]),
+            row["binding_id"],
+            row["attempts"],
+            row["created_at"],
+        )
+
+    def issue_job_current(self, job: IssueJob) -> bool:
+        return (
+            self.db.execute(
+                """SELECT 1 FROM issue_jobs j JOIN projects p ON p.slug = j.project_slug
+               WHERE j.project_slug = ? AND j.id = ? AND p.issues_enabled""",
+                (job.project_slug, job.id),
+            ).fetchone()
+            is not None
+        )
+
+    def finish_issue_job(self, job: IssueJob) -> None:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM issue_jobs WHERE project_slug = ? AND id = ?",
+                (job.project_slug, job.id),
+            )
+
+    def defer_issue_job(self, job: IssueJob, next_at: int) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE issue_jobs SET next_at = ?, attempts = attempts + 1"
+                " WHERE project_slug = ? AND id = ?",
+                (next_at, job.project_slug, job.id),
+            )
+
+    def record_issue_cooldown(self, repository: str, ready_at: int) -> None:
+        with self.db:
+            self.db.execute(
+                """INSERT INTO issue_cooldowns VALUES (?, ?)
+                   ON CONFLICT(repository) DO UPDATE SET
+                   ready_at = max(issue_cooldowns.ready_at, excluded.ready_at)""",
+                (repository, ready_at),
+            )
+
+    def record_issue_changes(
+        self,
+        job: IssueJob,
+        *,
+        created: int | None = None,
+        updated: int | None = None,
+        closed: int | None = None,
+    ) -> None:
+        with self.db:
+            self.db.executemany(
+                """INSERT INTO issue_job_changes (job_id, kind, issue_number)
+                   SELECT id, ?, ? FROM issue_jobs WHERE project_slug = ? AND id = ?
+                   ON CONFLICT DO NOTHING""",
+                (
+                    (kind, number, job.project_slug, job.id)
+                    for kind, number in (
+                        ("created", created),
+                        ("updated", updated),
+                        ("closed", closed),
+                    )
+                    if number is not None
+                ),
+            )
+
+    def issue_changes(self, job: IssueJob) -> tuple[list[int], list[int], list[int]]:
+        changes: dict[str, list[int]] = {"created": [], "updated": [], "closed": []}
+        for row in self.db.execute(
+            """SELECT c.kind, c.issue_number FROM issue_job_changes c
+               JOIN issue_jobs j ON j.id = c.job_id
+               WHERE j.project_slug = ? AND j.id = ? ORDER BY c.issue_number""",
+            (job.project_slug, job.id),
+        ):
+            changes[row["kind"]].append(row["issue_number"])
+        return changes["created"], changes["updated"], changes["closed"]
+
+    def issue_links(self, slug: str) -> list[IssueLink]:
+        return [
+            IssueLink(
+                row["project_slug"],
+                row["key"],
+                row["issue_number"],
+                row["title"],
+                row["summary"],
+                row["comment_id"],
+                bool(row["comment_pending"]),
+            )
+            for row in self.db.execute(
+                "SELECT * FROM issue_links WHERE project_slug = ? ORDER BY key", (slug,)
+            )
+        ]
+
+    def save_issue_link(self, link: IssueLink) -> None:
+        with self.db:
+            self.db.execute(
+                """INSERT INTO issue_links VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(project_slug, key) DO UPDATE SET
+                   issue_number = excluded.issue_number, title = excluded.title,
+                   summary = excluded.summary, comment_id = excluded.comment_id,
+                   comment_pending = excluded.comment_pending""",
+                (
+                    link.project_slug,
+                    link.key,
+                    link.issue_number,
+                    link.title,
+                    link.summary,
+                    link.comment_id,
+                    link.comment_pending,
+                ),
+            )
+
+    def delete_issue_link(self, slug: str, key: str) -> None:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM issue_links WHERE project_slug = ? AND key = ?"
+                " AND issue_number IS NULL",
+                (slug, key),
+            )
 
     def set_file(self, slug: str, path: str, allowed: bool) -> bool:
         with self.db:
@@ -120,7 +344,7 @@ class Store:
             if removed:
                 self.db.execute("DELETE FROM messages WHERE chat = ?", (chat,))
                 self.db.execute("DELETE FROM operations WHERE chat = ?", (chat,))
-                self.db.execute("DELETE FROM review_retries WHERE chat = ?", (chat,))
+                self.db.execute("DELETE FROM review_work WHERE chat = ?", (chat,))
             return removed
 
     def poll_offset(self, now: int) -> int | None:
@@ -158,7 +382,9 @@ class Store:
             self.db.execute(
                 """INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(chat, thread, id) DO UPDATE SET
-                   version = excluded.version, body = excluded.body, queued_at = excluded.queued_at
+                   version = excluded.version, body = excluded.body,
+                   queued_at = CASE WHEN excluded.queued_at IS NOT NULL
+                       THEN COALESCE(messages.queued_at, excluded.queued_at) END
                    WHERE messages.version != excluded.version""",
                 (
                     room.chat_id,
@@ -172,17 +398,60 @@ class Store:
                 ),
             )
 
-    def context(self, room: Room, now: int, through: int | None = None) -> list[Note]:
+    def context(
+        self,
+        room: Room,
+        now: int,
+        through: int | None = None,
+        *,
+        include_ids: list[int] | None = None,
+    ) -> list[Note]:
         rows = self.db.execute(
-            """SELECT * FROM messages WHERE chat = ? AND thread = ? AND date > ?
-               AND (? IS NULL OR id <= ?) ORDER BY id DESC LIMIT ?""",
-            (room.chat_id, room.thread_id, now - DAY, through, through, CONTEXT_MESSAGES),
+            """WITH scoped AS (
+                   SELECT * FROM messages WHERE chat = ? AND thread = ? AND date > ?
+                   AND (? IS NULL OR id <= ?)
+               ), recent AS (SELECT * FROM scoped ORDER BY id DESC LIMIT ?)
+               SELECT * FROM recent
+               UNION
+               SELECT * FROM scoped WHERE id IN (SELECT value FROM json_each(?))
+               ORDER BY id""",
+            (
+                room.chat_id,
+                room.thread_id,
+                now - DAY,
+                through,
+                through,
+                CONTEXT_MESSAGES,
+                json.dumps(include_ids or []),
+            ),
         ).fetchall()
         return [
             Note(
                 row["id"], row["body"], row["version"], row["date"], row["queued_at"], row["author"]
             )
-            for row in reversed(rows)
+            for row in rows
+        ]
+
+    def review_message_ids(
+        self, room: Room, now: int, *, since: int | None = None, include_paused: bool = True
+    ) -> list[int]:
+        return [
+            int(row["id"])
+            for row in self.db.execute(
+                """SELECT m.id FROM messages m
+                   LEFT JOIN review_paused p USING (chat, thread, id)
+                   WHERE m.chat = ? AND m.thread = ? AND m.date > ?
+                     AND (? OR m.queued_at <= ?) AND (? OR p.version IS NOT m.version)
+                   ORDER BY m.id""",
+                (
+                    room.chat_id,
+                    room.thread_id,
+                    now - DAY if since is None else since,
+                    since is not None,
+                    now,
+                    include_paused,
+                ),
+            )
         ]
 
     def invalidate_source(self, room: Room, message_id: int, version: int) -> None:
@@ -210,58 +479,138 @@ class Store:
                 return True
         return False
 
-    def due_room(self, now: int, *, allow_quiet: bool = True) -> Room | None:
+    def due_room(self, now: int) -> Room | None:
         row = self.db.execute(
-            """SELECT m.chat, m.thread FROM messages m
-               LEFT JOIN review_retries r ON r.chat = m.chat AND r.thread = m.thread
-               WHERE m.queued_at IS NOT NULL AND COALESCE(r.ready_at, 0) <= ?
+            """SELECT chat, thread, ready_at FROM review_work WHERE ready_at <= ?
+               UNION ALL
+               SELECT m.chat, m.thread, min(m.queued_at) + ? AS ready_at FROM messages m
+               LEFT JOIN review_work w USING (chat, thread)
+               LEFT JOIN review_paused p USING (chat, thread, id)
+               WHERE w.chat IS NULL AND p.version IS NOT m.version AND m.queued_at <= ?
                GROUP BY m.chat, m.thread
-               HAVING min(m.queued_at) + ? <= ? OR (? AND max(m.queued_at) + ? <= ?)
-               ORDER BY min(m.queued_at) LIMIT 1""",
-            (now, MAX_BATCH_WAIT, now, allow_quiet, QUIET_PERIOD, now),
+               ORDER BY ready_at, chat, thread LIMIT 1""",
+            (now, self.update_interval_seconds, now - self.update_interval_seconds),
         ).fetchone()
         return Room(row["chat"], row["thread"]) if row else None
 
-    def defer_review(self, room: Room, now: int) -> int:
-        with self.db:
-            row = self.db.execute(
-                """INSERT INTO review_retries VALUES (?, ?, ?, 1)
-                   ON CONFLICT(chat, thread) DO UPDATE SET
-                   attempts = attempts + 1, ready_at = excluded.ready_at
-                   RETURNING attempts""",
-                (room.chat_id, room.thread_id, now + 60),
-            ).fetchone()
-        return int(row["attempts"])
+    def review_work(self, room: Room) -> ReviewWork | None:
+        row = self.db.execute(
+            "SELECT payload FROM review_work WHERE chat = ? AND thread = ?",
+            (room.chat_id, room.thread_id),
+        ).fetchone()
+        return ReviewWork.model_validate_json(row["payload"]) if row else None
 
-    def consume_batch(self, room: Room, through: int) -> None:
+    def save_review_step(
+        self,
+        room: Room,
+        work: ReviewWork | None,
+        *,
+        proposal: Operation | None = None,
+        consumed: list[int] | None = None,
+        paused: list[Note] | None = None,
+    ) -> None:
+        room_ids = (room.chat_id, room.thread_id)
         with self.db:
-            self.db.execute(
-                "UPDATE messages SET queued_at = NULL "
-                "WHERE chat = ? AND thread = ? AND queued_at <= ?",
-                (room.chat_id, room.thread_id, through),
-            )
-
-            self.db.execute(
-                "DELETE FROM review_retries WHERE chat = ? AND thread = ?",
-                (room.chat_id, room.thread_id),
-            )
+            if proposal is not None:
+                self._save_operation(proposal)
+            if consumed:
+                self.db.execute(
+                    """UPDATE messages SET queued_at = NULL WHERE chat = ? AND thread = ?
+                       AND id IN (SELECT value FROM json_each(?))""",
+                    (*room_ids, json.dumps(consumed)),
+                )
+            if paused:
+                self.db.executemany(
+                    """INSERT INTO review_paused VALUES (?, ?, ?, ?)
+                       ON CONFLICT(chat, thread, id) DO UPDATE SET version = excluded.version""",
+                    ((*room_ids, note.message_id, note.version) for note in paused),
+                )
+            if work and work.parts:
+                ready_at = min(part.ready_at for part in work.parts)
+                self.db.execute(
+                    """INSERT INTO review_work VALUES (?, ?, ?, ?)
+                       ON CONFLICT(chat, thread) DO UPDATE SET
+                       ready_at = excluded.ready_at, payload = excluded.payload""",
+                    (*room_ids, ready_at, work.model_dump_json()),
+                )
+            else:
+                self.db.execute("DELETE FROM review_work WHERE chat = ? AND thread = ?", room_ids)
 
     def save(self, op: Operation) -> None:
         with self.db:
+            self._save_operation(op)
+
+    def save_commit_attempt(self, op: Operation) -> None:
+        assert op.status == "committing"
+        with self.db:
+            self._save_operation(op)
+            self._record_commit_sequence(op.id)
+
+    def _record_commit_sequence(self, operation_id: str) -> int:
+        row = self.db.execute(
+            """INSERT INTO issue_commit_attempts (operation_id) VALUES (?)
+               ON CONFLICT(operation_id) DO UPDATE SET sequence = excluded.sequence
+               RETURNING sequence""",
+            (operation_id,),
+        ).fetchone()
+        return int(row["sequence"])
+
+    def save_committed(
+        self, op: Operation, project: Project, now: int, *, recovery_head: str | None = None
+    ) -> None:
+        assert op.status == "committed" and op.commit is not None
+        with self.db:
+            row = self.db.execute("SELECT status FROM operations WHERE id = ?", (op.id,)).fetchone()
+            self._save_operation(op)
+            if row is not None and row["status"] == "committed":
+                return
+            attempt = self.db.execute(
+                "SELECT sequence FROM issue_commit_attempts WHERE operation_id = ?", (op.id,)
+            ).fetchone()
+            if attempt is None:
+                # An ancestor can seed the first sync, but cannot supersede a known bot commit.
+                if recovery_head is not None and recovery_head != op.commit:
+                    newer = self.db.execute(
+                        """SELECT 1 FROM issue_commit_watermarks WHERE project_slug = ?
+                           UNION ALL SELECT 1 FROM issue_jobs WHERE project_slug = ? LIMIT 1""",
+                        (project.slug, project.slug),
+                    ).fetchone()
+                    if newer is not None:
+                        return
+                sequence = self._record_commit_sequence(op.id)
+            else:
+                sequence = int(attempt["sequence"])
+            advanced = self.db.execute(
+                """INSERT INTO issue_commit_watermarks (project_slug, sequence) VALUES (?, ?)
+                   ON CONFLICT(project_slug) DO UPDATE SET sequence = excluded.sequence
+                   WHERE excluded.sequence > issue_commit_watermarks.sequence""",
+                (project.slug, sequence),
+            ).rowcount
+            if not advanced:
+                return
+            self.db.execute("DELETE FROM issue_jobs WHERE project_slug = ?", (project.slug,))
             self.db.execute(
-                """INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id)
-                   DO UPDATE SET status = excluded.status, next_at = excluded.next_at,
-                   payload = excluded.payload""",
-                (
-                    op.id,
-                    op.chat_id,
-                    op.thread_id,
-                    op.created_at,
-                    op.status,
-                    op.next_at,
-                    op.model_dump_json(),
-                ),
+                """INSERT INTO issue_jobs (project_slug, id, chat, thread, binding_id,
+                                           created_at, next_at)
+                   SELECT slug, ?, ?, ?, ?, ?, ? FROM projects WHERE slug = ? AND issues_enabled""",
+                (op.id, op.chat_id, op.thread_id, op.binding_id, now, now, project.slug),
             )
+
+    def _save_operation(self, op: Operation) -> None:
+        self.db.execute(
+            """INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id)
+               DO UPDATE SET status = excluded.status, next_at = excluded.next_at,
+               payload = excluded.payload""",
+            (
+                op.id,
+                op.chat_id,
+                op.thread_id,
+                op.created_at,
+                op.status,
+                op.next_at,
+                op.model_dump_json(),
+            ),
+        )
 
     def operation(self, op_id: str) -> Operation | None:
         row = self.db.execute("SELECT payload FROM operations WHERE id = ?", (op_id,)).fetchone()

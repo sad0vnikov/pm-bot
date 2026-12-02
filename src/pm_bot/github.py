@@ -1,8 +1,9 @@
 import base64
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import quote
 
 import httpx
@@ -11,6 +12,8 @@ import jwt
 from pm_bot.domain import (
     MAX_DOCUMENT_BYTES,
     Conflict,
+    Issue,
+    IssueComment,
     OutcomeUnknown,
     Project,
     ServiceError,
@@ -22,6 +25,10 @@ mutation($input: CreateCommitOnBranchInput!) {
   createCommitOnBranch(input: $input) { commit { oid } }
 }
 """
+
+TokenScope = Literal["contents", "issues"]
+CloseReason = Literal["completed", "not_planned"]
+WriteKind = Literal["commit", "issue"]
 
 
 @dataclass(frozen=True)
@@ -35,6 +42,102 @@ class CommitLookup:
 class AccessToken:
     value: str
     expires_at: float
+
+
+class GitHubRetry(ServiceError):
+    def __init__(self, retry_after: int | None) -> None:
+        super().__init__("GitHub: превышен лимит запросов.")
+        self.retry_after = retry_after
+
+
+class GitHubRejected(ServiceError):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"GitHub: HTTP {status_code}.")
+        self.status_code = status_code
+
+
+class GitHubNotSent(ServiceError):
+    """An issue mutation failed before its request was sent."""
+
+
+def _rate_limited(response: httpx.Response) -> bool:
+    if response.status_code == 429:
+        return True
+    if response.status_code != 403:
+        return False
+    if "retry-after" in response.headers or response.headers.get("x-ratelimit-remaining") == "0":
+        return True
+    try:
+        data = response.json()
+    except ValueError:
+        return False
+    message = str(data.get("message", "")).casefold() if isinstance(data, dict) else ""
+    return "secondary rate limit" in message or "api rate limit exceeded" in message
+
+
+def _retry_after(response: httpx.Response) -> int | None:
+    retry_after = response.headers.get("retry-after", "")
+    if re.fullmatch(r"[0-9]{1,10}", retry_after):
+        return int(retry_after)
+    if response.headers.get("x-ratelimit-remaining") == "0":
+        reset = response.headers.get("x-ratelimit-reset", "")
+        if re.fullmatch(r"[0-9]{1,12}", reset):
+            return max(1, int(reset) - int(time.time()) + 1)
+    return None
+
+
+def _issue_identity(data: dict[str, Any]) -> tuple[str, int | None]:
+    user = data.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    app = data.get("performed_via_github_app")
+    app_id = app.get("id") if isinstance(app, dict) else None
+    return login if isinstance(login, str) else "", app_id if type(app_id) is int else None
+
+
+def _issue_body(data: dict[str, Any]) -> str:
+    body = data["body"]
+    if body is None:
+        return ""
+    if isinstance(body, str):
+        return body
+    raise ValueError("Invalid issue body")
+
+
+def _parse_issue(data: dict[str, Any]) -> Issue:
+    if "pull_request" in data:
+        raise GitHubRejected(404)
+    number, title, state, url = (data[key] for key in ("number", "title", "state", "html_url"))
+    if (
+        type(number) is not int
+        or number < 1
+        or not isinstance(title, str)
+        or state not in {"open", "closed"}
+        or not isinstance(url, str)
+        or not url
+    ):
+        raise ValueError("Invalid issue")
+    author, app_id = _issue_identity(data)
+    return Issue(number, title, _issue_body(data), state, url, author, app_id)
+
+
+def _parse_issue_comment(data: dict[str, Any]) -> IssueComment:
+    comment_id = data["id"]
+    if type(comment_id) is not int or comment_id < 1:
+        raise ValueError("Invalid issue comment")
+    author, app_id = _issue_identity(data)
+    return IssueComment(comment_id, _issue_body(data), author, app_id)
+
+
+def _unexpected_response(*, mutation: bool) -> ServiceError:
+    error = OutcomeUnknown if mutation else ServiceError
+    return error("GitHub: неожиданный ответ API.")
+
+
+def _read_sha(data: object) -> str:
+    sha = data.get("sha") if isinstance(data, dict) else None
+    if not isinstance(sha, str) or not sha:
+        raise _unexpected_response(mutation=False)
+    return sha
 
 
 def repository_name(value: str) -> str:
@@ -66,11 +169,12 @@ class GitHub:
         self.client = client
         self.app_id = app_id
         self.private_key = private_key
-        self.tokens: dict[str, AccessToken] = {}
+        self.tokens: dict[tuple[str, TokenScope], AccessToken] = {}
+        self._issue_bot_login: str | None = None
 
-    async def _request(
-        self, method: str, route: str, token: str, *, mutation: bool = False, **kwargs: Any
-    ) -> dict[str, Any]:
+    async def _send(
+        self, method: str, route: str, token: str, *, write: WriteKind | None = None, **kwargs: Any
+    ) -> httpx.Response:
         try:
             response = await self.client.request(
                 method,
@@ -81,43 +185,64 @@ class GitHub:
                 },
                 **kwargs,
             )
-        except httpx.RequestError:
-            error = OutcomeUnknown if mutation else ServiceError
+        except httpx.RequestError as failure:
+            if write == "issue" and isinstance(
+                failure, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            ):
+                raise GitHubNotSent("GitHub: не удалось установить соединение.") from None
+            error = OutcomeUnknown if write is not None else ServiceError
             raise error("GitHub: соединение прервалось.") from None
         if not response.is_success:
-            error = OutcomeUnknown if mutation and response.status_code >= 500 else ServiceError
+            if _rate_limited(response):
+                raise GitHubRetry(_retry_after(response))
+            if response.is_client_error:
+                raise GitHubRejected(response.status_code)
+            error = OutcomeUnknown if write and response.status_code >= 500 else ServiceError
             raise error(f"GitHub: HTTP {response.status_code}.")
+        return response
+
+    async def _request(
+        self, method: str, route: str, token: str, *, write: WriteKind | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        response = await self._send(method, route, token, write=write, **kwargs)
         try:
             parsed = response.json()
             if isinstance(parsed, dict):
                 return parsed
         except ValueError:
             pass
-        error = OutcomeUnknown if mutation else ServiceError
-        raise error("GitHub: неожиданный ответ API.")
+        raise _unexpected_response(mutation=write is not None)
 
-    async def _token(self, repository: str) -> str:
-        key = repository.casefold()
-        now = time.time()
-        cached = self.tokens.get(key)
-        if cached and cached.expires_at > now:
-            return cached.value
+    def _app_bearer(self, now: float) -> str:
         try:
-            bearer = jwt.encode(
+            return jwt.encode(
                 {"iat": int(now) - 60, "exp": int(now) + 540, "iss": str(self.app_id)},
                 self.private_key,
                 algorithm="RS256",
             )
         except (jwt.PyJWTError, ValueError):
             raise ServiceError("GitHub: проверьте приватный ключ приложения.") from None
+
+    async def _token(self, repository: str, scope: TokenScope = "contents") -> str:
+        key = (repository.casefold(), scope)
+        now = time.time()
+        cached = self.tokens.get(key)
+        if cached and cached.expires_at > now:
+            return cached.value
+        bearer = self._app_bearer(now)
         installation = await self._request("GET", f"/repos/{repository}/installation", bearer)
+        installation_id = installation.get("id")
+        if type(installation_id) is not int or installation_id < 1:
+            raise _unexpected_response(mutation=False)
         token = await self._request(
             "POST",
-            f"/app/installations/{int(installation['id'])}/access_tokens",
+            f"/app/installations/{installation_id}/access_tokens",
             bearer,
-            json={"repositories": [repository.split("/")[1]], "permissions": {"contents": "write"}},
+            json={"repositories": [repository.split("/")[1]], "permissions": {scope: "write"}},
         )
-        value = str(token["token"])
+        value = token.get("token")
+        if not isinstance(value, str) or not value:
+            raise _unexpected_response(mutation=False)
         self.tokens[key] = AccessToken(value, now + 50 * 60)
         return value
 
@@ -127,11 +252,11 @@ class GitHub:
 
     async def head(self, project: Project) -> str:
         data = await self._get(project, f"/git/ref/heads/{quote(project.branch, safe='/')}")
-        return str(data["object"]["sha"])
+        return _read_sha(data.get("object"))
 
     async def read(self, project: Project, sha: str, paths: list[str]) -> dict[str, str | None]:
         commit = await self._get(project, f"/git/commits/{sha}")
-        root = str(commit["tree"]["sha"])
+        root = _read_sha(commit.get("tree"))
         trees: dict[str, dict[str, Any]] = {}
         result: dict[str, str | None] = {}
         for path in paths:
@@ -139,13 +264,20 @@ class GitHub:
             if blob is None:
                 result[path] = None
                 continue
-            if int(blob["size"]) > MAX_DOCUMENT_BYTES:
+            size = blob.get("size")
+            if type(size) is not int or size < 0:
+                raise _unexpected_response(mutation=False)
+            if size > MAX_DOCUMENT_BYTES:
                 raise UserError(f"Файл {path} превышает 64 КиБ.")
-            raw = await self._get(project, f"/git/blobs/{blob['sha']}")
+            blob_sha = _read_sha(blob)
+            raw = await self._get(project, f"/git/blobs/{blob_sha}")
+            encoding, content = raw.get("encoding"), raw.get("content")
+            if not isinstance(encoding, str) or not isinstance(content, str):
+                raise _unexpected_response(mutation=False)
             try:
-                if raw["encoding"] != "base64":
+                if encoding != "base64":
                     raise ValueError("unexpected encoding")
-                contents = base64.b64decode("".join(raw["content"].split()), validate=True).decode()
+                contents = base64.b64decode("".join(content.split()), validate=True).decode()
             except (UnicodeError, ValueError):
                 raise UserError(f"Сохраните {path} в UTF-8.") from None
             if "\x00" in contents:
@@ -162,17 +294,29 @@ class GitHub:
                 data = await self._get(project, f"/git/trees/{tree}")
                 if data.get("truncated"):
                     raise ServiceError("GitHub: получено неполное дерево файлов.")
-                cache[tree] = {node["path"]: node for node in data["tree"]}
+                nodes = data.get("tree")
+                if not isinstance(nodes, list) or any(
+                    not isinstance(node, dict) or not isinstance(node.get("path"), str)
+                    for node in nodes
+                ):
+                    raise _unexpected_response(mutation=False)
+                cache[tree] = {node["path"]: node for node in nodes}
             entry = cache[tree].get(name)
             if entry is None:
                 return None
+            kind = entry.get("type")
+            if not isinstance(kind, str):
+                raise _unexpected_response(mutation=False)
             if index == len(parts) - 1:
-                if entry["type"] == "blob" and entry["mode"] == "100644":
+                mode = entry.get("mode")
+                if not isinstance(mode, str):
+                    raise _unexpected_response(mutation=False)
+                if kind == "blob" and mode == "100644":
                     return cast(dict[str, Any], entry)
                 break
-            if entry["type"] != "tree":
+            if kind != "tree":
                 break
-            tree = str(entry["sha"])
+            tree = _read_sha(entry)
         raise UserError(f"Путь {path} должен вести к обычному файлу Markdown.")
 
     async def commit(
@@ -183,7 +327,7 @@ class GitHub:
             "POST",
             "/graphql",
             token,
-            mutation=True,
+            write="commit",
             json={
                 "query": MUTATION,
                 "variables": {
@@ -244,3 +388,142 @@ class GitHub:
                 break
             sha = str(parents[0]["sha"])
         return CommitLookup(None, False, head)
+
+    async def _issue_pages[T](
+        self,
+        project: Project,
+        path: str,
+        parse: Callable[[dict[str, Any]], T],
+        *,
+        query: dict[str, str] | None = None,
+        exclude_pulls: bool = False,
+    ) -> list[T]:
+        token = await self._token(project.repository, "issues")
+        route = f"/repos/{project.repository}{path}"
+        page = 1
+        items: list[T] = []
+        while True:
+            response = await self._send(
+                "GET",
+                route,
+                token,
+                params={**(query or {}), "per_page": 100, "page": page},
+            )
+            try:
+                data = response.json()
+                if not isinstance(data, list):
+                    raise ValueError("Invalid collection")
+                for row in data:
+                    if not isinstance(row, dict):
+                        raise ValueError("Invalid collection item")
+                    if not (exclude_pulls and "pull_request" in row):
+                        items.append(parse(row))
+                next_link = response.links.get("next")
+                if next_link is None:
+                    return items
+                # Only use the page number. The request keeps its original route and selectors.
+                next_page = httpx.URL(next_link["url"]).params.get("page", "")
+                if not re.fullmatch(r"[0-9]{1,10}", next_page) or int(next_page) <= page:
+                    raise ValueError("Invalid next page")
+                page = int(next_page)
+            except (KeyError, TypeError, ValueError, httpx.InvalidURL):
+                raise _unexpected_response(mutation=False) from None
+
+    async def _issue_request[T](
+        self,
+        project: Project,
+        method: Literal["GET", "POST", "PATCH"],
+        path: str,
+        parse: Callable[[dict[str, Any]], T],
+        *,
+        payload: dict[str, str] | None = None,
+    ) -> T:
+        mutation = method != "GET"
+        try:
+            token = await self._token(project.repository, "issues")
+        except (GitHubRejected, GitHubRetry):
+            raise
+        except ServiceError as error:
+            if mutation:
+                raise GitHubNotSent(str(error)) from None
+            raise
+        request = {"json": payload} if payload is not None else {}
+        data = await self._request(
+            method,
+            f"/repos/{project.repository}{path}",
+            token,
+            write="issue" if mutation else None,
+            follow_redirects=False,
+            **request,
+        )
+        try:
+            return parse(data)
+        except (KeyError, TypeError, ValueError):
+            raise _unexpected_response(mutation=mutation) from None
+
+    async def list_issues(self, project: Project) -> list[Issue]:
+        return await self._issue_pages(
+            project,
+            "/issues",
+            _parse_issue,
+            query={"state": "all", "sort": "created", "direction": "asc"},
+            exclude_pulls=True,
+        )
+
+    async def get_issue(self, project: Project, number: int) -> Issue:
+        return await self._issue_request(project, "GET", f"/issues/{number}", _parse_issue)
+
+    async def create_issue(self, project: Project, title: str, body: str) -> Issue:
+        return await self._issue_request(
+            project, "POST", "/issues", _parse_issue, payload={"title": title, "body": body}
+        )
+
+    async def update_issue(
+        self,
+        project: Project,
+        number: int,
+        *,
+        body: str | None = None,
+        state_reason: CloseReason | None = None,
+    ) -> Issue:
+        payload = {}
+        if body is not None:
+            payload["body"] = body
+        if state_reason is not None:
+            payload["state"] = "closed"
+            payload["state_reason"] = state_reason
+        return await self._issue_request(
+            project, "PATCH", f"/issues/{number}", _parse_issue, payload=payload
+        )
+
+    async def list_issue_comments(self, project: Project, number: int) -> list[IssueComment]:
+        return await self._issue_pages(project, f"/issues/{number}/comments", _parse_issue_comment)
+
+    async def create_issue_comment(self, project: Project, number: int, body: str) -> IssueComment:
+        return await self._issue_request(
+            project,
+            "POST",
+            f"/issues/{number}/comments",
+            _parse_issue_comment,
+            payload={"body": body},
+        )
+
+    async def update_issue_comment(
+        self, project: Project, comment_id: int, body: str
+    ) -> IssueComment:
+        return await self._issue_request(
+            project,
+            "PATCH",
+            f"/issues/comments/{comment_id}",
+            _parse_issue_comment,
+            payload={"body": body},
+        )
+
+    async def issue_bot_login(self, project: Project) -> str:
+        if self._issue_bot_login is None:
+            data = await self._request("GET", "/app", self._app_bearer(time.time()))
+            slug = data.get("slug")
+            if not isinstance(slug, str) or not re.fullmatch(r"[a-zA-Z0-9-]+", slug):
+                raise _unexpected_response(mutation=False)
+            self._issue_bot_login = f"{slug}[bot]"
+        return self._issue_bot_login
