@@ -20,6 +20,7 @@ from pm_bot.domain import (
     ServiceError,
 )
 from pm_bot.github import CommitLookup
+from pm_bot.model import EditorContextTooLarge
 from pm_bot.telegram import Entity, Update
 
 ALPHA = Room(-100123450001, 12)
@@ -166,6 +167,30 @@ class FakeEditor:
                     )
                 )
         return EditPlan(explanation="Зафиксировали срок.", files=edits)
+
+
+class LimitedReviewEditor(FakeEditor):
+    def __init__(self, budget: int) -> None:
+        super().__init__()
+        self.budget = budget
+        self.invalid_ids: set[int] = set()
+        self.attempts: list[tuple[list[int], list[int]]] = []
+
+    async def classify(
+        self,
+        mode: str,
+        request: str,
+        notes: list[Note],
+        trigger_ids: list[int],
+        paths: tuple[str, ...],
+    ) -> Decision:
+        self.attempts.append((trigger_ids, [note.message_id for note in notes]))
+        if sum(len(note.text) for note in notes) > self.budget:
+            raise EditorContextTooLarge("exceeded context")
+        decision = await super().classify(mode, request, notes, trigger_ids, paths)
+        if self.invalid_ids.intersection(trigger_ids):
+            decision.paths = ["outside.md"]
+        return decision
 
 
 class Scenario:
@@ -489,6 +514,127 @@ async def test_manual_review_uses_recent_messages_and_requires_approval(scenario
     assert [operation for _, operation, _ in s.github.commits] == [proposal]
 
 
+@pytest.mark.parametrize("manual", [False, True])
+async def test_oversized_review_splits_into_proposals(scenario: Scenario, manual: bool) -> None:
+    s = scenario
+    await s.setup_chats()
+    text = "решили: срок — пятница"
+    editor = LimitedReviewEditor(2 * len(text))
+    s.bot.editor = editor
+    trigger_ids = [(await s.say(ALPHA, text)).update_id for _ in range(4)]
+    if manual:
+        await s.say(ALPHA, "/review")
+    else:
+        s.time += s.store.update_interval_seconds
+        await s.bot.review(ALPHA)
+
+    assert editor.attempts[0] == (trigger_ids, trigger_ids)
+    proposals = [s.store.operation(await s.due()) for _ in range(2)]
+    assert {tuple(op.trigger_ids) for op in proposals if op} == {
+        tuple(trigger_ids[:2]),
+        tuple(trigger_ids[2:]),
+    }
+    assert s.store.review_message_ids(ALPHA, s.time) == []
+    assert s.store.due_operation(s.time) is None
+
+
+async def test_review_trims_auxiliary_context_before_splitting(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    old = await s.say(ALPHA, "Длинное предыдущее обсуждение. " * 20)
+    s.time += s.store.update_interval_seconds
+    await s.bot.review(ALPHA)
+    assert s.store.review_message_ids(ALPHA, s.time) == []
+
+    text = "решили: срок — пятница"
+    editor = LimitedReviewEditor(2 * len(text))
+    s.bot.editor = editor
+    trigger_ids = [(await s.say(ALPHA, text)).update_id for _ in range(2)]
+    s.time += s.store.update_interval_seconds
+    await s.bot.review(ALPHA)
+
+    assert editor.attempts == [
+        (trigger_ids, [old.update_id, *trigger_ids]),
+        (trigger_ids, trigger_ids),
+    ]
+    proposal = s.store.operation(await s.due())
+    assert proposal and proposal.trigger_ids == trigger_ids
+    assert s.store.review_message_ids(ALPHA, s.time) == []
+    assert s.store.due_operation(s.time) is None
+
+
+async def test_review_proposal_can_replan_with_trimmed_context(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    await s.say(ALPHA, "Длинное предыдущее обсуждение. " * 20)
+    s.time += s.store.update_interval_seconds
+    await s.bot.review(ALPHA)
+
+    text = "решили: срок — пятница"
+    s.bot.editor = LimitedReviewEditor(len(text))
+    trigger = await s.say(ALPHA, text)
+    s.time += s.store.update_interval_seconds
+    await s.bot.review(ALPHA)
+    original_id = await s.due()
+
+    s.github.conflict_once = True
+    await s.say(ALPHA, f"/approve {original_id}")
+    assert await s.due() == original_id
+    replacement = s.store.operation(await s.due())
+    assert replacement and replacement.id != original_id
+    assert replacement.trigger_ids == [trigger.update_id]
+    assert replacement.base == "external"
+
+
+async def test_review_retains_oversized_message_and_processes_other_messages(
+    scenario: Scenario,
+) -> None:
+    s = scenario
+    await s.setup_chats()
+    text = "решили: срок — пятница"
+    s.bot.editor = LimitedReviewEditor(len(text))
+    first = await s.say(ALPHA, text)
+    oversized = await s.say(ALPHA, text * 5)
+    last = await s.say(ALPHA, text)
+    s.time += s.store.update_interval_seconds
+    await s.bot.review(ALPHA)
+
+    assert s.store.review_message_ids(ALPHA, s.time) == [oversized.update_id]
+    assert s.store.due_room(s.time) is None
+    assert "Лимит контекста" in s.telegram.messages[-1][1]
+    proposals = [s.store.operation(await s.due()) for _ in range(2)]
+    assert {tuple(op.trigger_ids) for op in proposals if op} == {
+        (first.update_id,),
+        (last.update_id,),
+    }
+
+    new = await s.say(ALPHA, text)
+    s.time += 60
+    assert s.store.due_room(s.time) == ALPHA
+    await s.bot.review(ALPHA)
+    proposal = s.store.operation(await s.due())
+    assert proposal and proposal.trigger_ids == [new.update_id]
+    assert s.store.review_message_ids(ALPHA, s.time) == [oversized.update_id]
+
+
+async def test_review_retains_batch_whose_plan_is_invalid(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    text = "решили: срок — пятница"
+    editor = LimitedReviewEditor(len(text))
+    s.bot.editor = editor
+    invalid = await s.say(ALPHA, text)
+    editor.invalid_ids.add(invalid.update_id)
+    valid = await s.say(ALPHA, text)
+    s.time += s.store.update_interval_seconds
+    await s.bot.review(ALPHA)
+
+    proposal = s.store.operation(await s.due())
+    assert proposal and proposal.trigger_ids == [valid.update_id]
+    assert s.store.review_message_ids(ALPHA, s.time) == [invalid.update_id]
+    assert s.store.due_room(s.time) is None
+
+
 async def test_manual_review_reports_when_there_are_no_changes(scenario: Scenario) -> None:
     s = scenario
     await s.setup_chats()
@@ -715,6 +861,33 @@ async def test_resend_recovers_an_uncertain_commit_and_sends_files(scenario: Sce
     assert len(s.github.commits) == 1
     job = s.store.due_issue_job(s.time)
     assert job is not None and job.id == op_id
+
+
+async def test_resend_of_an_older_commit_keeps_issue_job_in_newer_room(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    s.github.timeout_after_commit = True
+    await s.say(ALPHA, "/update Зафиксируй срок")
+    [(_, old_id, old_sha)] = s.github.commits
+    old = s.store.operation(old_id)
+    assert old is not None
+    await s.bot.uncertain(old)
+
+    s.github.snapshots["org/alpha"]["external"] = {
+        **s.github.snapshots["org/alpha"][old_sha],
+        REQUIREMENTS: "# Второе решение\nСрок — TBD.\n",
+    }
+    s.github.heads["org/alpha"] = "external"
+    await s.say(BETA, "/update Зафиксируй второй срок")
+    [_, (_, new_id, _)] = s.github.commits
+
+    await s.say(ALPHA, f"/resend {old_id}")
+    job = s.store.due_issue_job(s.time)
+    assert job is not None and job.id == new_id and job.room == BETA
+    assert [(room, path) for room, path, _, _ in s.telegram.documents] == [
+        (ALPHA, CHECKLIST),
+        (ALPHA, REQUIREMENTS),
+    ]
 
 
 async def test_proposal_after_edit_needs_new_evidence(scenario: Scenario) -> None:

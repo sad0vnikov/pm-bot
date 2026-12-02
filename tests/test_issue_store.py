@@ -159,3 +159,76 @@ def test_job_insert_failure_rolls_back_commit_and_keeps_previous_job(tmp_path: P
     assert store.due_issue_job(101) == previous_job
     assert store.issue_changes(previous_job) == ([7], [], [])
     store.close()
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_late_commit_recovery_keeps_newer_sync_with_equal_operation_times(
+    tmp_path: Path, finished: bool
+) -> None:
+    database = tmp_path / "bot.sqlite3"
+    store = Store(database)
+    project = Project("p", "org/repo", "docs", ())
+    assert store.create_project(project.slug, project.repository, project.branch)
+    older = committed("zzz").model_copy(update={"commit": "first-sha"})
+    newer = committed("aaa").model_copy(update={"base": "first-sha", "commit": "second-sha"})
+    store.save_commit_attempt(older.model_copy(update={"status": "committing", "commit": None}))
+    store.save(older.model_copy(update={"status": "uncertain", "commit": None}))
+    store.save_commit_attempt(newer.model_copy(update={"status": "committing", "commit": None}))
+    store.save_committed(newer, project, 100)
+    job = store.due_issue_job(100)
+    assert job is not None and job.id == newer.id
+    store.record_issue_changes(job, created=7)
+    if finished:
+        store.finish_issue_job(job)
+    store.close()
+
+    store = Store(database)
+    store.save_committed(older, project, 110, recovery_head="second-sha")
+    assert store.operation(older.id) == older
+    assert store.due_issue_job(110) == (None if finished else job)
+    assert store.issue_changes(job) == (([], [], []) if finished else ([7], [], []))
+    store.close()
+
+
+def test_replanned_commit_gets_a_later_attempt_sequence(tmp_path: Path) -> None:
+    store = Store(tmp_path / "bot.sqlite3")
+    project = Project("p", "org/repo", "docs", ())
+    assert store.create_project(project.slug, project.repository, project.branch)
+    first = committed("first")
+    store.save_commit_attempt(first.model_copy(update={"status": "committing", "commit": None}))
+    store.save(first.model_copy(update={"status": "replan", "commit": None}))
+
+    intervening = committed("intervening").model_copy(update={"commit": "intervening-sha"})
+    store.save_commit_attempt(
+        intervening.model_copy(update={"status": "committing", "commit": None})
+    )
+    store.save_committed(intervening, project, 100)
+
+    replanned = first.model_copy(update={"base": "intervening-sha", "revisions": 1})
+    store.save_commit_attempt(replanned.model_copy(update={"status": "committing", "commit": None}))
+    store.save_committed(replanned, project, 101)
+    job = store.due_issue_job(101)
+    assert job is not None and job.id == first.id
+    store.close()
+
+
+@pytest.mark.parametrize("head", ["recovered-sha", "newer-sha"])
+def test_legacy_recovery_schedules_issue_sync_only_for_tip(tmp_path: Path, head: str) -> None:
+    database = tmp_path / "bot.sqlite3"
+    store = Store(database)
+    project = Project("p", "org/repo", "docs", ())
+    assert store.create_project(project.slug, project.repository, project.branch)
+    recovered = committed("legacy").model_copy(update={"commit": "recovered-sha"})
+    store.save(recovered.model_copy(update={"status": "uncertain", "commit": None}))
+    store.db.executescript("DROP TABLE issue_commit_attempts; DROP TABLE issue_commit_watermarks;")
+    store.close()
+
+    store = Store(database)
+    store.save_committed(recovered, project, 200, recovery_head=head)
+    assert store.operation(recovered.id) == recovered
+    job = store.due_issue_job(200)
+    if head == "recovered-sha":
+        assert job is not None and job.id == recovered.id
+    else:
+        assert job is None
+    store.close()

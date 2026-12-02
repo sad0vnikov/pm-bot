@@ -24,10 +24,11 @@ from pm_bot.issue_model import IssueContextTooLarge, IssueEvidence, IssuePlan, I
 
 log = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
-BLOCK = re.compile(
+LEGACY_OWNER = re.compile(
     r"(?ms)^<!-- pm-bot:issue:([a-z0-9_-]+):([0-9a-f]{64}):start -->\n"
     r".*?^<!-- pm-bot:issue:\1:\2:end -->$"
 )
+OWNER = re.compile(r"(?m)^<!-- pm-bot:issue:([a-z0-9_-]+):([0-9a-f]{64}):owner -->$")
 INLINE_LINK = re.compile(r"\[[^\]\n]*\]\(\s*<?([^\s)>]+)>?[^)\n]*\)")
 REF = re.compile(
     r"https://github\.com/([\w.-]+/[\w.-]+)/issues/([1-9][0-9]{0,17})(?![0-9])"
@@ -45,7 +46,7 @@ STATUS = re.compile(
 )
 CANCELLED = re.compile(r"(?i)^(?:cancelled|canceled|not planned|отмен[её]н[аоы]?|отказались)$")
 MENTION = re.compile(r"(?<![\w@])@([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9_-]+)?)")
-FENCE = re.compile(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})")
+FENCE = re.compile(r"(?m)^ {0,3}(`{3,}|~{3,})([^\r\n]*)")
 
 
 class IssueGitHub(Protocol):
@@ -61,8 +62,7 @@ class IssueGitHub(Protocol):
         project: Project,
         number: int,
         *,
-        body: str | None = None,
-        state_reason: Literal["completed", "not_planned"] | None = None,
+        state_reason: Literal["completed", "not_planned"],
     ) -> Issue: ...
     async def issue_bot_login(self, project: Project) -> str: ...
     async def list_issue_comments(self, project: Project, number: int) -> list[IssueComment]: ...
@@ -136,12 +136,14 @@ def evidence_source(snapshot: Snapshot, evidence: IssueEvidence) -> EvidenceSour
         line_end = len(document)
     fence = ""
     for match in FENCE.finditer(document, 0, line_end):
+        marks, suffix = match.groups()
+        if not fence and marks[0] == "`" and "`" in suffix:
+            continue
         if match.start() >= line_start:
             return None
-        fence_marks = match[1]
         if not fence:
-            fence = fence_marks
-        elif fence[0] == fence_marks[0] and len(fence_marks) >= len(fence):
+            fence = marks
+        elif fence[0] == marks[0] and len(marks) >= len(fence) and not suffix.strip(" \t"):
             fence = ""
     if fence:
         return None
@@ -294,8 +296,11 @@ def marker(link: IssueLink, suffix: str) -> str:
     return f"<!-- pm-bot:issue:{link.project_slug}:{link.key}:{suffix} -->"
 
 
+def document_links(sources: tuple[str, ...]) -> str:
+    return "\n".join(f"- [Документ {index}]({url})" for index, url in enumerate(sources, 1))
+
+
 def context_body(change: TaskChange) -> str:
-    links = "\n".join(f"- [Документ {index}]({url})" for index, url in enumerate(change.sources, 1))
     status = {
         "open": "Открыта",
         "completed": "Выполнена",
@@ -304,12 +309,12 @@ def context_body(change: TaskChange) -> str:
     return (
         f"### {change.task.title.strip()}\n\n"
         f"{change.task.summary.strip()}\n\n"
-        f"**Статус по документам** — {status}\n\n{links}"
+        f"**Статус по документам** — {status}\n\n{document_links(change.sources)}"
     )
 
 
-def managed_block(link: IssueLink, context: str) -> str:
-    return f"{marker(link, 'start')}\n{context}\n{marker(link, 'end')}"
+def owner_markers(body: str) -> list[tuple[str, str]]:
+    return OWNER.findall(body) + LEGACY_OWNER.findall(body)
 
 
 class IssueRun:
@@ -365,8 +370,11 @@ class IssueSync:
         except ServiceError as error:
             if self.store.issue_job_current(job) and job.attempts + 1 < MAX_ATTEMPTS:
                 delay = 15 * (job.attempts + 1)
-                if isinstance(error, GitHubRetry) and error.retry_after is not None:
-                    delay = max(delay, error.retry_after)
+                if isinstance(error, GitHubRetry):
+                    rate_delay = error.retry_after
+                    if rate_delay is None:
+                        rate_delay = 60 * 2**job.attempts
+                    delay = max(delay, rate_delay)
                 self.store.defer_issue_job(job, self.now() + delay)
             else:
                 await self.finish(run, project, problem=str(error))
@@ -427,7 +435,7 @@ class IssueSync:
             except PublicationPending:
                 pending = True
         if pending:
-            raise PublicationPending("GitHub пока не подтвердил создание Issue или комментария.")
+            raise PublicationPending("GitHub пока не подтвердил изменение Issue или комментария.")
         return skipped
 
     async def authored(self, project: Project, item: Issue | IssueComment) -> bool:
@@ -445,8 +453,7 @@ class IssueSync:
         links = {link.key: link for link in self.store.issue_links(project.slug)}
         candidates: dict[str, list[int]] = {}
         for issue in issues.values():
-            for block in BLOCK.finditer(issue.body):
-                slug, key = block.groups()
+            for slug, key in owner_markers(issue.body):
                 if slug == project.slug and await self.authored(project, issue):
                     candidates.setdefault(key, []).append(issue.number)
         self.check_job(job, project)
@@ -479,35 +486,42 @@ class IssueSync:
     ) -> bool:
         job = run.job
         link = change.link
+        self.check_job(job, snapshot.project)
         if link.issue_number is None:
             if link.key in links:
                 raise PublicationPending
-            await self.create(run, snapshot, change)
+            issue = await self.create(run, snapshot, change)
+            change = replace(change, link=replace(link, issue_number=issue.number))
+            self.check_job(job, snapshot.project)
+            await self.update_comment(run, snapshot, change, issue.number)
             return True
 
-        await self.write_guard(job, snapshot)
         issue = await self.github.get_issue(snapshot.project, link.issue_number)
+        owners = owner_markers(issue.body) if await self.authored(snapshot.project, issue) else []
+        if owners and owners != [(link.project_slug, link.key)]:
+            return False
+
         self.check_job(job, snapshot.project)
-        owned_blocks = (
-            list(BLOCK.finditer(issue.body)) if await self.authored(snapshot.project, issue) else []
-        )
-        if owned_blocks:
-            if len(owned_blocks) != 1 or owned_blocks[0].groups() != (link.project_slug, link.key):
-                return False
-            await self.update_owned(run, snapshot, change, issue, owned_blocks[0])
-        else:
-            await self.update_comment(run, snapshot, change, issue)
+        await self.update_comment(run, snapshot, change, issue.number)
+        if owners and issue.state == "open" and change.task.status != "open":
+            reason: Literal["completed", "not_planned"] = (
+                "completed" if change.task.status == "completed" else "not_planned"
+            )
+            await self.close_owned(run, snapshot, issue.number, link.key, reason)
         return True
 
-    async def create(self, run: IssueRun, snapshot: Snapshot, change: TaskChange) -> None:
-        job = run.job
-        await self.write_guard(job, snapshot)
+    async def create(self, run: IssueRun, snapshot: Snapshot, change: TaskChange) -> Issue:
+        await self.write_guard(run.job, snapshot)
         link = change.link
         self.store.save_issue_link(link)
+        body = (
+            f"{marker(link, 'owner')}\n"
+            f"### Сведения на момент создания\n\n{link.summary}\n\n"
+            f"{document_links(change.sources)}\n\n"
+            "Актуальные сведения из документов бот ведёт в комментарии."
+        )
         try:
-            issue = await self.github.create_issue(
-                snapshot.project, link.title, managed_block(link, context_body(change))
-            )
+            issue = await self.github.create_issue(snapshot.project, link.title, body)
         except (GitHubNotSent, GitHubRejected, GitHubRetry):
             self.store.delete_issue_link(link.project_slug, link.key)
             raise
@@ -515,48 +529,35 @@ class IssueSync:
             raise PublicationPending from None
         self.store.save_issue_link(replace(link, issue_number=issue.number))
         run.record(created=issue.number)
+        return issue
 
-    async def update_owned(
+    async def close_owned(
         self,
         run: IssueRun,
         snapshot: Snapshot,
-        change: TaskChange,
-        issue: Issue,
-        block: re.Match[str],
+        number: int,
+        key: str,
+        reason: Literal["completed", "not_planned"],
     ) -> None:
-        job = run.job
-        desired = managed_block(change.link, context_body(change))
-        body = None
-        if not snapshot.equivalent(block[0], desired):
-            body = issue.body[: block.start()] + desired + issue.body[block.end() :]
-        reason: Literal["completed", "not_planned"] | None = None
-        if issue.state == "open" and change.task.status != "open":
-            reason = "completed" if change.task.status == "completed" else "not_planned"
-        if body is None and reason is None:
+        self.check_job(run.job, snapshot.project)
+        current = await self.github.get_issue(snapshot.project, number)
+        if (
+            current.state != "open"
+            or owner_markers(current.body) != [(snapshot.project.slug, key)]
+            or not await self.authored(snapshot.project, current)
+        ):
             return
-        self.check_job(job, snapshot.project)
+        await self.write_guard(run.job, snapshot)
         try:
-            await self.github.update_issue(
-                snapshot.project, issue.number, body=body, state_reason=reason
-            )
+            await self.github.update_issue(snapshot.project, number, state_reason=reason)
         except OutcomeUnknown:
-            latest = await self.github.get_issue(snapshot.project, issue.number)
-            if (body is not None and desired not in latest.body) or (
-                reason is not None and latest.state != "closed"
-            ):
+            latest = await self.github.get_issue(snapshot.project, number)
+            if latest.state != "closed":
                 raise PublicationPending from None
-        self.store.save_issue_link(
-            replace(
-                change.link, title=change.task.title.strip(), summary=change.task.summary.strip()
-            )
-        )
-        if body is not None:
-            run.record(updated=issue.number)
-        if reason is not None:
-            run.record(closed=issue.number)
+        run.record(closed=number)
 
     async def update_comment(
-        self, run: IssueRun, snapshot: Snapshot, change: TaskChange, issue: Issue
+        self, run: IssueRun, snapshot: Snapshot, change: TaskChange, number: int
     ) -> None:
         job = run.job
         link = replace(
@@ -564,7 +565,7 @@ class IssueSync:
         )
         identifier = marker(link, "comment")
         desired = f"{identifier}\n{context_body(change)}"
-        comments = await self.github.list_issue_comments(snapshot.project, issue.number)
+        comments = await self.github.list_issue_comments(snapshot.project, number)
         matches = [
             item
             for item in comments
@@ -578,8 +579,8 @@ class IssueSync:
             self.check_job(job, snapshot.project)
             self.store.save_issue_link(replace(link, comment_id=comment.id, comment_pending=False))
             if snapshot.equivalent(comment.body, desired):
-                if link.comment_pending:
-                    run.record(updated=issue.number)
+                if link.comment_pending and number not in run.created:
+                    run.record(updated=number)
                 return
             await self.write_guard(job, snapshot)
             await self.github.update_issue_comment(snapshot.project, comment.id, desired)
@@ -589,16 +590,15 @@ class IssueSync:
             await self.write_guard(job, snapshot)
             self.store.save_issue_link(replace(link, comment_id=None, comment_pending=True))
             try:
-                comment = await self.github.create_issue_comment(
-                    snapshot.project, issue.number, desired
-                )
+                comment = await self.github.create_issue_comment(snapshot.project, number, desired)
             except (GitHubNotSent, GitHubRejected, GitHubRetry):
                 self.store.save_issue_link(replace(link, comment_pending=False))
                 raise
             except OutcomeUnknown:
                 raise PublicationPending from None
             self.store.save_issue_link(replace(link, comment_id=comment.id, comment_pending=False))
-        run.record(updated=issue.number)
+        if number not in run.created:
+            run.record(updated=number)
 
     async def finish(
         self, run: IssueRun, project: Project, *, skipped: int = 0, problem: str = ""

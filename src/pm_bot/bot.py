@@ -10,6 +10,7 @@ from uuid import NAMESPACE_OID, uuid5
 
 from pm_bot.db import Store
 from pm_bot.domain import (
+    CONTEXT_MESSAGES,
     DAY,
     MAX_EDIT_BYTES,
     Binding,
@@ -27,6 +28,7 @@ from pm_bot.domain import (
     validate_path,
 )
 from pm_bot.github import CommitLookup, branch_name, repository_name
+from pm_bot.model import EditorContextTooLarge
 from pm_bot.telegram import CallbackQuery, Message, RepliedMessage, Update
 
 log = logging.getLogger(__name__)
@@ -366,38 +368,77 @@ class Bot:
         if manual and not trigger_ids:
             await self.tell(room, "За этот интервал я не получила сообщений для разбора.")
             return
-        proposal = existing = None
-        if binding and binding.project.paths and trigger_ids:
-            notes = self.store.context(room, now, through=max(trigger_ids), include_ids=trigger_ids)
-            pending_ids = set(trigger_ids)
-            fingerprint = ",".join(
-                f"{note.message_id}:{note.version}"
-                for note in notes
-                if note.message_id in pending_ids
-            )
-            op_id = operation_id(binding.id, "proactive", room.thread_id, fingerprint)
-            existing = self.store.operation(op_id)
+        if not binding or not binding.project.paths or not trigger_ids:
+            self.store.complete_review(room, now, None, since=since)
+            return
+
+        batches = [(trigger_ids, CONTEXT_MESSAGES)]
+        made_proposal = had_proposal = False
+        over_limit = 0
+        invalid_patch: UserError | None = None
+        while batches:
+            batch, context_limit = batches.pop()
+            pending_ids = set(batch)
+            notes = self.store.context(room, now, through=batch[-1], include_ids=batch)
+            context_ids = [note.message_id for note in notes if note.message_id not in pending_ids]
+            excess = len(context_ids) - context_limit
+            if excess > 0:
+                context_ids = context_ids[excess:]
+                kept_ids = pending_ids | set(context_ids)
+                notes = [note for note in notes if note.message_id in kept_ids]
             try:
-                if existing is None:
-                    proposal = await self.prepare(
-                        binding, op_id, "proactive", trigger_ids, notes=notes
-                    )
-            except UserError:
-                if manual:
-                    raise
-                log.info("Proactive change did not pass validation")
+                proposal, existing = await self.prepare_review(binding, batch, notes)
+            except EditorContextTooLarge:
+                if context_ids:
+                    batches.append((batch, len(context_ids) // 2))
+                elif len(batch) > 1:
+                    middle = len(batch) // 2
+                    batches.append((batch[middle:], CONTEXT_MESSAGES // 2))
+                    batches.append((batch[:middle], CONTEXT_MESSAGES // 2))
+                else:
+                    over_limit += 1
+                continue
+            except UserError as error:
+                invalid_patch = invalid_patch or error
+                continue
             except ServiceError:
                 if manual:
                     raise
-                if self.store.defer_review(room, now) < MAX_ATTEMPTS:
-                    return
-                log.warning("Proactive review failed after %s attempts", MAX_ATTEMPTS)
-        self.store.complete_review(room, now, proposal, since=since)
-        if manual and proposal is None:
-            if existing is not None:
+                if self.store.defer_review(room, self.now()) == MAX_ATTEMPTS:
+                    log.warning("Proactive review still failed after %s attempts", MAX_ATTEMPTS)
+                return
+            self.store.complete_review(room, now, proposal, since=since, trigger_ids=batch)
+            made_proposal |= proposal is not None
+            had_proposal |= existing
+        if over_limit or invalid_patch is not None:
+            attempts = self.store.defer_review(room, self.now())
+            if invalid_patch is not None:
+                if manual:
+                    await self.tell(room, str(invalid_patch))
+                elif attempts == 1:
+                    log.info("Proactive change did not pass validation")
+            if over_limit and (manual or attempts == 1):
+                await self.tell(
+                    room,
+                    f"Лимит контекста модели помешал разобрать сообщения — {over_limit}.",
+                )
+        elif manual and not made_proposal:
+            if had_proposal:
                 await self.tell(room, "По этой переписке уже подготовлено предложение.")
             else:
                 await self.tell(room, "В недавней переписке я не нашла правок для документов.")
+
+    async def prepare_review(
+        self, binding: Binding, trigger_ids: list[int], notes: list[Note]
+    ) -> tuple[Operation | None, bool]:
+        pending_ids = set(trigger_ids)
+        fingerprint = ",".join(
+            f"{note.message_id}:{note.version}" for note in notes if note.message_id in pending_ids
+        )
+        op_id = operation_id(binding.id, "proactive", binding.room.thread_id, fingerprint)
+        if self.store.operation(op_id) is not None:
+            return None, True
+        return await self.prepare(binding, op_id, "proactive", trigger_ids, notes=notes), False
 
     async def prepare(
         self,
@@ -620,7 +661,9 @@ class Bot:
                     if contents != op.changes:
                         await self.uncertain(op)
                     else:
-                        await self.record_commit(op, project, lookup.commit)
+                        await self.record_commit(
+                            op, project, lookup.commit, recovery_head=lookup.head
+                        )
                     return
             except (ServiceError, UserError):
                 await self.defer_recovery(op)
@@ -634,7 +677,7 @@ class Bot:
 
         op.attempts += 1
         op.next_at = self.now() + 10 * op.attempts
-        self.store.save(op)
+        self.store.save_commit_attempt(op)
         try:
             sha = await self.documents.commit(project, op.base, op.id, op.changes)
         except Conflict:
@@ -677,7 +720,7 @@ class Bot:
             for path, text in contents.items()
         ):
             return False
-        await self.record_commit(op, project, lookup.commit)
+        await self.record_commit(op, project, lookup.commit, recovery_head=lookup.head)
         return True
 
     async def mark_conflict(self, op: Operation, binding: Binding) -> None:
@@ -699,9 +742,7 @@ class Bot:
         try:
             replacement = self.store.operation(replacement_id) if replacement_id != op.id else None
             if replacement is None:
-                replacement = await self.prepare(
-                    binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1
-                )
+                replacement = await self.prepare_replacement(binding, replacement_id, op)
             if replacement:
                 self.store.save(replacement)
             if replacement is None or replacement_id != op.id:
@@ -717,12 +758,35 @@ class Bot:
             self.close(op)
             await self.tell(op.room, str(error))
 
-    async def record_commit(self, op: Operation, project: Project, sha: str) -> None:
+    async def prepare_replacement(
+        self, binding: Binding, replacement_id: str, op: Operation
+    ) -> Operation | None:
+        try:
+            return await self.prepare(
+                binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1
+            )
+        except EditorContextTooLarge:
+            if op.kind != "proactive":
+                raise
+            required_ids = set(op.trigger_ids) | op.sources.keys()
+            notes = self.store.context(
+                op.room, self.now(), through=max(op.trigger_ids), include_ids=sorted(required_ids)
+            )
+            selected = [note for note in notes if note.message_id in required_ids]
+            if len(selected) == len(notes):
+                raise
+            return await self.prepare(
+                binding, replacement_id, op.kind, op.trigger_ids, op.revisions + 1, notes=selected
+            )
+
+    async def record_commit(
+        self, op: Operation, project: Project, sha: str, *, recovery_head: str | None = None
+    ) -> None:
         op.status = "committed"
         op.commit = sha
         op.changes = {}
         op.next_at = self.now()
-        self.store.save_committed(op, project, self.now())
+        self.store.save_committed(op, project, self.now(), recovery_head=recovery_head)
         await self.notify_commit(op, project)
 
     async def publish_status(self, op: Operation, text: str) -> None:

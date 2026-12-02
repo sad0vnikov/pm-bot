@@ -196,6 +196,38 @@ async def test_uncertain_issue_write_is_sanitized(failure: str) -> None:
     assert PRIVATE_ERROR not in str(error.value)
 
 
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError])
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+async def test_issue_write_connection_failures_are_known_not_sent(
+    failure: type[httpx.RequestError], method: str
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == method
+        raise failure(PRIVATE_ERROR)
+
+    async with client_for(handle) as client:
+        github = GitHub(client, 101, b"ignored")
+        with pytest.raises(GitHubNotSent) as error:
+            if method == "POST":
+                await github.create_issue(PROJECT, "Issue", "body")
+            else:
+                await github.update_issue_comment(PROJECT, 42, "body")
+    assert PRIVATE_ERROR not in str(error.value)
+
+
+async def test_issue_write_failure_sending_body_remains_uncertain() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == f"{REPO}/issues/7/comments"
+        raise httpx.WriteError(PRIVATE_ERROR)
+
+    async with client_for(handle) as client:
+        github = GitHub(client, 101, b"ignored")
+        with pytest.raises(OutcomeUnknown) as error:
+            await github.create_issue_comment(PROJECT, 7, "body")
+    assert PRIVATE_ERROR not in str(error.value)
+
+
 @pytest.mark.parametrize(
     ("status", "headers", "message", "retry_after"),
     [

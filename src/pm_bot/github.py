@@ -28,6 +28,7 @@ mutation($input: CreateCommitOnBranchInput!) {
 
 TokenScope = Literal["contents", "issues"]
 CloseReason = Literal["completed", "not_planned"]
+WriteKind = Literal["commit", "issue"]
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,7 @@ class GitHubRejected(ServiceError):
 
 
 class GitHubNotSent(ServiceError):
-    """Preparing an issue mutation failed before its request was sent."""
+    """An issue mutation failed before its request was sent."""
 
 
 def _rate_limited(response: httpx.Response) -> bool:
@@ -172,7 +173,7 @@ class GitHub:
         self._issue_bot_login: str | None = None
 
     async def _send(
-        self, method: str, route: str, token: str, *, mutation: bool = False, **kwargs: Any
+        self, method: str, route: str, token: str, *, write: WriteKind | None = None, **kwargs: Any
     ) -> httpx.Response:
         try:
             response = await self.client.request(
@@ -184,29 +185,33 @@ class GitHub:
                 },
                 **kwargs,
             )
-        except httpx.RequestError:
-            error = OutcomeUnknown if mutation else ServiceError
+        except httpx.RequestError as failure:
+            if write == "issue" and isinstance(
+                failure, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            ):
+                raise GitHubNotSent("GitHub: не удалось установить соединение.") from None
+            error = OutcomeUnknown if write is not None else ServiceError
             raise error("GitHub: соединение прервалось.") from None
         if not response.is_success:
             if _rate_limited(response):
                 raise GitHubRetry(_retry_after(response))
             if response.is_client_error:
                 raise GitHubRejected(response.status_code)
-            error = OutcomeUnknown if mutation and response.status_code >= 500 else ServiceError
+            error = OutcomeUnknown if write and response.status_code >= 500 else ServiceError
             raise error(f"GitHub: HTTP {response.status_code}.")
         return response
 
     async def _request(
-        self, method: str, route: str, token: str, *, mutation: bool = False, **kwargs: Any
+        self, method: str, route: str, token: str, *, write: WriteKind | None = None, **kwargs: Any
     ) -> dict[str, Any]:
-        response = await self._send(method, route, token, mutation=mutation, **kwargs)
+        response = await self._send(method, route, token, write=write, **kwargs)
         try:
             parsed = response.json()
             if isinstance(parsed, dict):
                 return parsed
         except ValueError:
             pass
-        raise _unexpected_response(mutation=mutation)
+        raise _unexpected_response(mutation=write is not None)
 
     def _app_bearer(self, now: float) -> str:
         try:
@@ -322,7 +327,7 @@ class GitHub:
             "POST",
             "/graphql",
             token,
-            mutation=True,
+            write="commit",
             json={
                 "query": MUTATION,
                 "variables": {
@@ -444,7 +449,12 @@ class GitHub:
             raise
         request = {"json": payload} if payload is not None else {}
         data = await self._request(
-            method, f"/repos/{project.repository}{path}", token, mutation=mutation, **request
+            method,
+            f"/repos/{project.repository}{path}",
+            token,
+            write="issue" if mutation else None,
+            follow_redirects=False,
+            **request,
         )
         try:
             return parse(data)

@@ -50,6 +50,14 @@ CREATE TABLE IF NOT EXISTS operations (
     created_at INTEGER NOT NULL, status TEXT NOT NULL, next_at INTEGER, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS operations_due ON operations(next_at) WHERE next_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS issue_commit_attempts (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT NOT NULL UNIQUE REFERENCES operations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS issue_commit_watermarks (
+    project_slug TEXT PRIMARY KEY REFERENCES projects(slug),
+    sequence INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS proposal_messages (
     chat INTEGER NOT NULL, thread INTEGER NOT NULL, message_id INTEGER NOT NULL,
     operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
@@ -468,15 +476,30 @@ class Store:
         return int(row["attempts"])
 
     def complete_review(
-        self, room: Room, through: int, proposal: Operation | None, *, since: int | None = None
+        self,
+        room: Room,
+        through: int,
+        proposal: Operation | None,
+        *,
+        since: int | None = None,
+        trigger_ids: list[int] | None = None,
     ) -> None:
         with self.db:
             if proposal is not None:
                 self._save_operation(proposal)
             self.db.execute(
                 "UPDATE messages SET queued_at = NULL "
-                "WHERE chat = ? AND thread = ? AND queued_at <= ? AND (? IS NULL OR date > ?)",
-                (room.chat_id, room.thread_id, through, since, since),
+                "WHERE chat = ? AND thread = ? AND queued_at <= ? AND (? IS NULL OR date > ?) "
+                "AND (? OR id IN (SELECT value FROM json_each(?)))",
+                (
+                    room.chat_id,
+                    room.thread_id,
+                    through,
+                    since,
+                    since,
+                    trigger_ids is None,
+                    json.dumps(trigger_ids or []),
+                ),
             )
 
             self.db.execute(
@@ -493,12 +516,47 @@ class Store:
         with self.db:
             self._save_operation(op)
 
-    def save_committed(self, op: Operation, project: Project, now: int) -> None:
+    def save_commit_attempt(self, op: Operation) -> None:
+        assert op.status == "committing"
+        with self.db:
+            self._save_operation(op)
+            self._record_commit_sequence(op.id)
+
+    def _record_commit_sequence(self, operation_id: str) -> int:
+        row = self.db.execute(
+            """INSERT INTO issue_commit_attempts (operation_id) VALUES (?)
+               ON CONFLICT(operation_id) DO UPDATE SET sequence = excluded.sequence
+               RETURNING sequence""",
+            (operation_id,),
+        ).fetchone()
+        return int(row["sequence"])
+
+    def save_committed(
+        self, op: Operation, project: Project, now: int, *, recovery_head: str | None = None
+    ) -> None:
         assert op.status == "committed" and op.commit is not None
         with self.db:
             row = self.db.execute("SELECT status FROM operations WHERE id = ?", (op.id,)).fetchone()
             self._save_operation(op)
             if row is not None and row["status"] == "committed":
+                return
+            attempt = self.db.execute(
+                "SELECT sequence FROM issue_commit_attempts WHERE operation_id = ?", (op.id,)
+            ).fetchone()
+            if attempt is None:
+                # Legacy operations lack a sequence. Only a recovered branch tip is current.
+                if recovery_head is not None and recovery_head != op.commit:
+                    return
+                sequence = self._record_commit_sequence(op.id)
+            else:
+                sequence = int(attempt["sequence"])
+            advanced = self.db.execute(
+                """INSERT INTO issue_commit_watermarks (project_slug, sequence) VALUES (?, ?)
+                   ON CONFLICT(project_slug) DO UPDATE SET sequence = excluded.sequence
+                   WHERE excluded.sequence > issue_commit_watermarks.sequence""",
+                (project.slug, sequence),
+            ).rowcount
+            if not advanced:
                 return
             self.db.execute("DELETE FROM issue_jobs WHERE project_slug = ?", (project.slug,))
             self.db.execute(

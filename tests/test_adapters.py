@@ -11,7 +11,7 @@ from openai import AsyncOpenAI
 
 from pm_bot.domain import Conflict, Note, OutcomeUnknown, Project, Room, ServiceError, UserError
 from pm_bot.github import CommitLookup, GitHub, branch_name
-from pm_bot.model import OpenAIEditor
+from pm_bot.model import EditorContextTooLarge, OpenAIEditor
 from pm_bot.telegram import TelegramAPI
 
 
@@ -125,13 +125,18 @@ async def test_github_scoped_app_token_snapshot_and_atomic_commit(github_key: by
         assert calls.count("/app/installations/671/access_tokens") == 1
 
 
-async def test_github_network_error_after_attempt_is_unknown(github_key: bytes) -> None:
+@pytest.mark.parametrize(
+    "failure", [httpx.ReadTimeout, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError]
+)
+async def test_github_commit_network_error_is_unknown(
+    github_key: bytes, failure: type[httpx.RequestError]
+) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/installation"):
             return httpx.Response(200, json={"id": 1})
         if request.url.path.endswith("/access_tokens"):
             return httpx.Response(201, json={"token": "test-key"})
-        raise httpx.ReadTimeout("confidential adapter details")
+        raise failure("confidential adapter details")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         github = GitHub(client, 1, github_key)
@@ -300,6 +305,40 @@ async def test_openai_failure_is_sanitized() -> None:
     ) as client:
         editor = OpenAIEditor(client, "test-model")
         with pytest.raises(ServiceError, match="^OpenAI: запрос"):
+            await editor.classify("proactive", "", [], [], ("docs/requirements.md",))
+
+
+@pytest.mark.parametrize("truncated_output", [False, True])
+async def test_openai_editor_reports_context_limit(truncated_output: bool) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not truncated_output:
+            return httpx.Response(
+                400,
+                json={"error": {"code": "context_length_exceeded", "message": "provider details"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [
+                    {
+                        "type": "message",
+                        "status": "incomplete",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": '{"explanation":'}],
+                    }
+                ],
+            },
+        )
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    ) as client:
+        editor = OpenAIEditor(client, "test-model")
+        with pytest.raises(EditorContextTooLarge, match="превыша"):
             await editor.classify("proactive", "", [], [], ("docs/requirements.md",))
 
 
