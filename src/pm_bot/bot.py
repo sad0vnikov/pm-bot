@@ -212,7 +212,8 @@ class Bot:
                     "В группе используйте /update для правки документов. "
                     "Команда /review проверяет недавнюю переписку и предлагает правку. "
                     "Оператор настраивает проект командами /project_create, "
-                    "/project_file_add, /project_file_remove и /project_issues.",
+                    "/project_file_add, /project_file_remove и /project_issues. "
+                    "Для ручной сверки используйте /project_issues <проект> sync.",
                 )
             elif command in ADMIN_COMMANDS:
                 if sender.id != self.project_operator_id:
@@ -311,11 +312,26 @@ class Bot:
             await self.tell(room, f"Проект {slug} создан. Добавьте файлы через /project_file_add.")
             return
         if command == "project_issues":
-            if len(parts) not in {1, 2} or (len(parts) == 2 and parts[1] not in {"on", "off"}):
-                raise UserError("Используйте /project_issues <проект> [on|off].")
+            if len(parts) not in {1, 2} or (
+                len(parts) == 2 and parts[1] not in {"on", "off", "sync"}
+            ):
+                raise UserError("Используйте /project_issues <проект> [on|off|sync].")
             project = self.store.project(parts[0])
             if project is None:
                 raise UserError("Проект с таким именем не найден.")
+            if len(parts) == 2 and parts[1] == "sync":
+                if not project.paths:
+                    raise UserError("Добавьте разрешённые Markdown-файлы в настройки проекта.")
+                if not self.store.enqueue_issue_sync(project.slug, room, self.now()):
+                    raise UserError(
+                        f"Включите синхронизацию командой /project_issues {project.slug} on."
+                    )
+                await self.tell(
+                    room,
+                    f"Запрос на синхронизацию GitHub Issues для проекта {project.slug} принят. "
+                    "Сообщу результат здесь.",
+                )
+                return
             enabled = project.issues_enabled
             if len(parts) == 2:
                 enabled = parts[1] == "on"

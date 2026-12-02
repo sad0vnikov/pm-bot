@@ -81,6 +81,11 @@ CREATE TABLE IF NOT EXISTS issue_jobs (
     next_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS issue_jobs_due ON issue_jobs(next_at);
+CREATE TABLE IF NOT EXISTS issue_sync_requests (
+    project_slug TEXT PRIMARY KEY REFERENCES projects(slug),
+    chat INTEGER NOT NULL,
+    thread INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS issue_cooldowns (
     repository TEXT PRIMARY KEY COLLATE NOCASE, ready_at INTEGER NOT NULL
 );
@@ -178,7 +183,28 @@ class Store:
             )
             if not enabled:
                 self.db.execute("DELETE FROM issue_jobs WHERE project_slug = ?", (slug,))
+                self.db.execute("DELETE FROM issue_sync_requests WHERE project_slug = ?", (slug,))
             return found
+
+    def enqueue_issue_sync(self, slug: str, room: Room, now: int) -> bool:
+        with self.db:
+            requested = self.db.execute(
+                """INSERT INTO issue_sync_requests (project_slug, chat, thread)
+                   SELECT slug, ?, ? FROM projects WHERE slug = ? AND issues_enabled
+                   ON CONFLICT(project_slug) DO UPDATE SET
+                       chat = excluded.chat, thread = excluded.thread""",
+                (room.chat_id, room.thread_id, slug),
+            ).rowcount
+            if not requested:
+                return False
+            # Keep an existing job, its retries, and its original notification destination.
+            self.db.execute(
+                """INSERT INTO issue_jobs (project_slug, id, chat, thread, binding_id,
+                                           created_at, next_at)
+                   VALUES (?, ?, ?, ?, '', ?, ?) ON CONFLICT(project_slug) DO NOTHING""",
+                (slug, uuid4().hex, room.chat_id, room.thread_id, now, now),
+            )
+            return True
 
     def due_issue_job(self, now: int) -> IssueJob | None:
         row = self.db.execute(
@@ -210,12 +236,19 @@ class Store:
             is not None
         )
 
-    def finish_issue_job(self, job: IssueJob) -> None:
+    def finish_issue_job(self, job: IssueJob) -> Room | None:
         with self.db:
-            self.db.execute(
+            finished = self.db.execute(
                 "DELETE FROM issue_jobs WHERE project_slug = ? AND id = ?",
                 (job.project_slug, job.id),
-            )
+            ).rowcount
+            if not finished:
+                return None
+            request = self.db.execute(
+                "DELETE FROM issue_sync_requests WHERE project_slug = ? RETURNING chat, thread",
+                (job.project_slug,),
+            ).fetchone()
+            return Room(request["chat"], request["thread"]) if request else None
 
     def defer_issue_job(self, job: IssueJob, next_at: int) -> None:
         with self.db:
@@ -572,7 +605,8 @@ class Store:
                 if recovery_head is not None and recovery_head != op.commit:
                     newer = self.db.execute(
                         """SELECT 1 FROM issue_commit_watermarks WHERE project_slug = ?
-                           UNION ALL SELECT 1 FROM issue_jobs WHERE project_slug = ? LIMIT 1""",
+                           UNION ALL SELECT 1 FROM issue_jobs
+                               WHERE project_slug = ? AND binding_id <> '' LIMIT 1""",
                         (project.slug, project.slug),
                     ).fetchone()
                     if newer is not None:

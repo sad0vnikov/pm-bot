@@ -619,8 +619,9 @@ class IssueSync:
     ) -> None:
         job = run.job
         current = self.store.issue_job_current(job)
+        requester = None
         if current:
-            self.store.finish_issue_job(job)
+            requester = self.store.finish_issue_job(job)
         else:
             skipped, problem = 0, ""
         created, updated, closed = (
@@ -641,9 +642,14 @@ class IssueSync:
         if problem:
             log.warning("Issue sync for %s: %s", project.slug, problem)
             parts.append(f"Сбой синхронизации — {problem}")
-        binding = self.store.binding(job.room)
+        binding = self.store.binding(job.room) if job.binding_id else None
         if parts and binding and binding.id == job.binding_id:
             await self.notify(job.room, "Синхронизация GitHub Issues\n" + "\n".join(parts))
+        if requester is not None:
+            summary = "\n".join(parts) if parts else "Изменений нет."
+            await self.notify(
+                requester, f"Синхронизация GitHub Issues для проекта {project.slug}\n{summary}"
+            )
 
 
 async def process_issues(sync: IssueSync) -> None:

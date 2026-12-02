@@ -219,6 +219,51 @@ def scenario(tmp_path: Path) -> Scenario:
     return Scenario(tmp_path / "bot.sqlite3")
 
 
+async def test_manual_issue_sync_runs_after_restart_and_reports_no_changes_on_repeat(
+    scenario: Scenario,
+) -> None:
+    operator = Room(42, 18)
+    scenario.planner.output = IssuePlan(tasks=[task(FIRST)])
+    assert scenario.store.enqueue_issue_sync("demo", operator, scenario.now)
+    scenario.store.close()
+    scenario.store = Store(scenario.path)
+
+    await scenario.run()
+
+    assert scenario.github.read_paths == ["docs/new.md", PATH]
+    assert scenario.github.creates == 1
+    [(room, text)] = scenario.notifications
+    assert room == operator and f"{LIST}1" in text
+    assert scenario.store.due_issue_job(scenario.now) is None
+
+    assert scenario.store.enqueue_issue_sync("demo", operator, scenario.now)
+    await scenario.run()
+
+    assert scenario.github.creates == 1
+    assert scenario.notifications[-1] == (
+        operator,
+        "Синхронизация GitHub Issues для проекта demo\nИзменений нет.",
+    )
+
+
+async def test_manual_request_survives_replacement_of_automatic_job(scenario: Scenario) -> None:
+    operator = Room(42)
+    scenario.enqueue(task(FIRST))
+    original = scenario.store.due_issue_job(scenario.now)
+    assert original is not None
+    assert scenario.store.enqueue_issue_sync("demo", operator, scenario.now)
+    assert scenario.store.due_issue_job(scenario.now) == original
+
+    scenario.enqueue(task(FIRST))
+    assert not scenario.store.issue_job_current(original)
+    assert scenario.store.finish_issue_job(original) is None
+    await scenario.run()
+
+    assert scenario.github.creates == 1
+    assert [room for room, _ in scenario.notifications] == [ROOM, operator]
+    assert all(f"{LIST}1" in text for _, text in scenario.notifications)
+
+
 async def test_create_resync_and_explicit_close_of_owned_issue(scenario: Scenario) -> None:
     scenario.enqueue(task(FIRST))
     await scenario.run()

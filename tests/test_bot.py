@@ -366,6 +366,36 @@ async def test_project_issues_is_a_private_operator_command(scenario: Scenario) 
     assert binding is not None and binding.project.issues_enabled
 
 
+async def test_manual_issue_sync_needs_an_enabled_project_and_private_operator(
+    scenario: Scenario,
+) -> None:
+    s = scenario
+    await s.say(PRIVATE, "/project_create alpha org/alpha main", user_id=42)
+    command = "/project_issues alpha sync"
+    await s.say(PRIVATE, command, user_id=42)
+    assert "Добавьте разрешённые Markdown-файлы" in s.telegram.messages[-1][1]
+    await s.say(PRIVATE, f"/project_file_add alpha {REQUIREMENTS}", user_id=42)
+    await s.say(PRIVATE, command)
+    assert "доступна оператору" in s.telegram.messages[-1][1]
+    await s.say(ALPHA, command, user_id=42)
+    assert s.store.due_issue_job(s.time) is None
+
+    await s.say(PRIVATE, "/project_issues alpha off", user_id=42)
+    await s.say(PRIVATE, command, user_id=42)
+    assert "/project_issues alpha on" in s.telegram.messages[-1][1]
+    assert s.store.due_issue_job(s.time) is None
+    await s.say(PRIVATE, "/project_issues alpha on", user_id=42)
+    assert s.store.due_issue_job(s.time) is None
+
+    await s.say(PRIVATE, command, user_id=42)
+    job = s.store.due_issue_job(s.time)
+    assert job is not None and (job.project_slug, job.room) == ("alpha", PRIVATE)
+    assert "принят" in s.telegram.messages[-1][1]
+    await s.say(PRIVATE, command, user_id=42)
+    assert s.store.due_issue_job(s.time) == job
+    assert not s.github.commits
+
+
 @pytest.mark.parametrize("flow", ["update", "review"])
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_issue_job_is_queued_only_after_a_confirmed_document_commit(
