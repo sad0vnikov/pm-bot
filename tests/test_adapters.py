@@ -379,3 +379,111 @@ def test_cli_accepts_base64_github_key(
     assert main() == 0
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_BASE64", "invalid base64!")
     assert main() == 2
+
+
+async def test_github_creates_review_branch_and_reads_pull_state_and_commits(
+    github_key: bytes,
+) -> None:
+    project = Project("pm", "team/app", "docs/live", ())
+    work_branch = "pm-bot/pm/generation"
+    work = Project(project.slug, project.repository, work_branch, ())
+    calls: list[tuple[str, str]] = []
+    opened = False
+    closed = False
+    merged = False
+    branch_exists = False
+    target = project.branch
+    permissions: list[dict[str, str]] = []
+
+    def pull_payload() -> dict[str, object]:
+        repo = {"full_name": "team/app"}
+        return {
+            "number": 7,
+            "state": "closed" if merged or closed else "open",
+            "merged": merged,
+            "merge_commit_sha": "result",
+            "base": {"ref": target, "sha": "base", "repo": repo},
+            "head": {"ref": work_branch, "sha": "pr-head", "repo": repo},
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal opened, branch_exists
+        route = request.url.path
+        method = request.method
+        calls.append((method, route))
+        if route.endswith("/installation"):
+            return httpx.Response(200, json={"id": 671})
+        if route.endswith("/access_tokens"):
+            parsed = json.loads(request.content)
+            assert parsed["repositories"] == ["app"]
+            permissions.append(parsed["permissions"])
+            return httpx.Response(201, json={"token": "-".join(parsed["permissions"])})
+        if route.endswith("/git/ref/heads/" + work_branch):
+            if branch_exists:
+                return httpx.Response(200, json={"object": {"sha": "base"}})
+            return httpx.Response(404, json={"message": "Reference not found"})
+        if route.endswith("/git/refs"):
+            assert method == "POST"
+            assert request.headers["Authorization"] == "Bearer contents"
+            assert json.loads(request.content) == {
+                "ref": "refs/heads/" + work_branch,
+                "sha": "base",
+            }
+            branch_exists = True
+            return httpx.Response(201, json={"object": {"sha": "base"}})
+        if route.endswith("/pulls"):
+            assert request.headers["Authorization"] == "Bearer pull_requests-contents"
+            if method == "GET":
+                assert request.url.params["head"] == "team:" + work_branch
+                assert request.url.params["state"] == "all"
+                return httpx.Response(200, json=[{"number": 7}] if opened else [])
+            assert method == "POST"
+            data = json.loads(request.content)
+            assert data["base"] == "docs/live" and data["head"] == work_branch
+            opened = True
+            return httpx.Response(201, json=pull_payload())
+        if route.endswith("/pulls/7"):
+            assert method == "GET"
+            return httpx.Response(200, json=pull_payload())
+        if route == "/graphql":
+            args = json.loads(request.content)["variables"]
+            assert (args["owner"], args["repo"], args["number"]) == ("team", "app", 7)
+            first = args["after"] is None
+            if not first:
+                assert args["after"] == "page-2"
+            commit = {"oid": "first" if first else "last", "message": "PM-Bot-Operation: edit"}
+            connection = {
+                "nodes": [{"commit": commit}],
+                "pageInfo": {"hasNextPage": first, "endCursor": "page-2" if first else None},
+            }
+            return httpx.Response(
+                200, json={"data": {"repository": {"pullRequest": {"commits": connection}}}}
+            )
+        if route.endswith("/compare/pr-head...result"):
+            assert request.url.params["per_page"] == "1"
+            return httpx.Response(200, json={"status": "ahead"})
+        raise AssertionError((method, route))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        github = GitHub(client, 101, github_key)
+        assert await github.branch_head(work) is None
+        await github.create_branch(work, "base")
+        assert await github.branch_head(work) == "base"
+        assert await github.find_pull(project, work_branch) is None
+        assert (await github.create_pull(project, work_branch)).state == "open"
+        closed = True
+        pull = await github.find_pull(project, work_branch)
+        assert pull is not None and pull.state == "closed" and pull.merge_commit is None
+        merged = True
+        pull = await github.get_pull(project, 7, work_branch)
+        assert pull.state == "merged" and pull.merge_commit == "result"
+        assert list(await github.pull_commits(project, 7)) == ["first", "last"]
+        assert await github.includes_commit(project, "pr-head", "result")
+        target = "other"
+        with pytest.raises(ServiceError, match="ветки PR отличаются"):
+            await github.get_pull(project, 7, work_branch)
+        assert permissions == [
+            {"contents": "write"},
+            {"pull_requests": "write", "contents": "read"},
+        ]
+        assert ("PUT", "/repos/team/app/pulls/7/merge") not in calls

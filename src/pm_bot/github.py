@@ -16,6 +16,7 @@ from pm_bot.domain import (
     IssueComment,
     OutcomeUnknown,
     Project,
+    PullRequest,
     ServiceError,
     UserError,
 )
@@ -38,9 +39,22 @@ mutation($input: CreateIssueInput!) {
 }
 """
 
-TokenScope = Literal["contents", "issues"]
+PULL_COMMITS = """
+query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      commits(first: 100, after: $after) {
+        nodes { commit { oid message } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+TokenScope = Literal["contents", "issues", "pull_requests"]
 CloseReason = Literal["completed", "not_planned"]
-WriteKind = Literal["commit", "issue"]
+WriteKind = Literal["commit", "issue", "pull"]
 
 
 @dataclass(frozen=True)
@@ -152,6 +166,25 @@ def _read_sha(data: object) -> str:
     return sha
 
 
+def _parse_pull(data: dict[str, Any], project: Project, branch: str) -> PullRequest:
+    number, state = data["number"], data["state"]
+    if type(number) is not int or number < 1 or state not in {"open", "closed"}:
+        raise ValueError("Invalid pull request")
+    head, base = data["head"], data["base"]
+    if (
+        head["ref"] != branch
+        or base["ref"] != project.branch
+        or str(head["repo"]["full_name"]).casefold() != project.repository.casefold()
+        or str(base["repo"]["full_name"]).casefold() != project.repository.casefold()
+    ):
+        raise ServiceError("GitHub: ветки PR отличаются от настроек проекта.")
+    merged = bool(data.get("merged") or data.get("merged_at"))
+    merge_commit = data.get("merge_commit_sha") if merged else None
+    if merged and (not isinstance(merge_commit, str) or not merge_commit):
+        raise ValueError("Missing merge commit")
+    return PullRequest(number, "merged" if merged else state, _read_sha(head), merge_commit)
+
+
 def repository_name(value: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", value):
         raise UserError("Укажите репозиторий в формате owner/repo.")
@@ -246,11 +279,14 @@ class GitHub:
         installation_id = installation.get("id")
         if type(installation_id) is not int or installation_id < 1:
             raise _unexpected_response(mutation=False)
+        permissions = {scope: "write"}
+        if scope == "pull_requests":
+            permissions["contents"] = "read"
         token = await self._request(
             "POST",
             f"/app/installations/{installation_id}/access_tokens",
             bearer,
-            json={"repositories": [repository.split("/")[1]], "permissions": {scope: "write"}},
+            json={"repositories": [repository.split("/")[1]], "permissions": permissions},
         )
         value = token.get("token")
         if not isinstance(value, str) or not value:
@@ -265,6 +301,116 @@ class GitHub:
     async def head(self, project: Project) -> str:
         data = await self._get(project, f"/git/ref/heads/{quote(project.branch, safe='/')}")
         return _read_sha(data.get("object"))
+
+    async def branch_head(self, project: Project) -> str | None:
+        try:
+            return await self.head(project)
+        except GitHubRejected as error:
+            if error.status_code != 404:
+                raise
+            return None
+
+    async def create_branch(self, project: Project, base: str) -> None:
+        await self._request(
+            "POST",
+            f"/repos/{project.repository}/git/refs",
+            await self._token(project.repository),
+            write="pull",
+            json={"ref": f"refs/heads/{project.branch}", "sha": base},
+        )
+
+    async def find_pull(self, project: Project, branch: str) -> PullRequest | None:
+        def find(row: dict[str, Any]) -> int:
+            number = row["number"]
+            if type(number) is not int or number < 1:
+                raise ValueError("Invalid pull request number")
+            return number
+
+        numbers = await self._pages(
+            project,
+            "/pulls",
+            find,
+            query={
+                "state": "all",
+                "head": f"{project.repository.split('/')[0]}:{branch}",
+            },
+            scope="pull_requests",
+        )
+        if len(numbers) > 1:
+            raise ServiceError("GitHub: для служебной ветки найдено несколько PR.")
+        return await self.get_pull(project, numbers[0], branch) if numbers else None
+
+    async def get_pull(self, project: Project, number: int, branch: str) -> PullRequest:
+        data = await self._request(
+            "GET",
+            f"/repos/{project.repository}/pulls/{number}",
+            await self._token(project.repository, "pull_requests"),
+        )
+        try:
+            return _parse_pull(data, project, branch)
+        except (KeyError, TypeError, ValueError):
+            raise _unexpected_response(mutation=False) from None
+
+    async def create_pull(self, project: Project, branch: str) -> PullRequest:
+        data = await self._request(
+            "POST",
+            f"/repos/{project.repository}/pulls",
+            await self._token(project.repository, "pull_requests"),
+            write="pull",
+            json={
+                "base": project.branch,
+                "head": branch,
+                "title": f"Update project documents ({project.slug})",
+            },
+        )
+        try:
+            return _parse_pull(data, project, branch)
+        except (KeyError, TypeError, ValueError):
+            raise _unexpected_response(mutation=True) from None
+
+    async def pull_commits(self, project: Project, number: int) -> dict[str, str]:
+        owner, repo = project.repository.split("/")
+        token = await self._token(project.repository, "pull_requests")
+        after = None
+        commits: dict[str, str] = {}
+        while True:
+            data = await self._request(
+                "POST",
+                "/graphql",
+                token,
+                json={
+                    "query": PULL_COMMITS,
+                    "variables": {"owner": owner, "repo": repo, "number": number, "after": after},
+                },
+            )
+            try:
+                if data.get("errors"):
+                    raise ValueError("Incomplete pull request")
+                page = data["data"]["repository"]["pullRequest"]["commits"]
+                for node in page["nodes"]:
+                    commit = node["commit"]
+                    sha, message = commit["oid"], commit["message"]
+                    if not isinstance(sha, str) or not isinstance(message, str):
+                        raise ValueError("Invalid commit")
+                    commits[sha] = message
+                info = page["pageInfo"]
+                if not info["hasNextPage"]:
+                    return commits
+                cursor = info["endCursor"]
+                if not isinstance(cursor, str) or not cursor or cursor == after:
+                    raise ValueError("Invalid next cursor")
+                after = cursor
+            except (KeyError, TypeError, ValueError):
+                raise _unexpected_response(mutation=False) from None
+
+    async def includes_commit(self, project: Project, commit: str, tip: str) -> bool:
+        if commit == tip:
+            return True
+        data = await self._get(project, f"/compare/{commit}...{tip}?per_page=1")
+        status = data.get("status")
+        if status not in {"ahead", "behind", "identical", "diverged"}:
+            raise _unexpected_response(mutation=False)
+        return status in {"ahead", "identical"}
 
     async def read(self, project: Project, sha: str, paths: list[str]) -> dict[str, str | None]:
         commit = await self._get(project, f"/git/commits/{sha}")
@@ -389,19 +535,22 @@ class GitHub:
             if sha == base:
                 return CommitLookup(None, True, head)
             data = await self._get(project, f"/git/commits/{sha}")
-            parents = data["parents"]
+            parents = data.get("parents")
+            message = data.get("message")
+            if not isinstance(parents, list) or not isinstance(message, str):
+                raise _unexpected_response(mutation=False)
             if (
                 len(parents) == 1
-                and parents[0]["sha"] == base
-                and f"PM-Bot-Operation: {operation_id}" in data["message"].splitlines()
+                and _read_sha(parents[0]) == base
+                and f"PM-Bot-Operation: {operation_id}" in message.splitlines()
             ):
                 return CommitLookup(sha, True, head)
             if not parents:
                 break
-            sha = str(parents[0]["sha"])
+            sha = _read_sha(parents[0])
         return CommitLookup(None, False, head)
 
-    async def _issue_pages[T](
+    async def _pages[T](
         self,
         project: Project,
         path: str,
@@ -409,8 +558,9 @@ class GitHub:
         *,
         query: dict[str, str] | None = None,
         exclude_pulls: bool = False,
+        scope: TokenScope = "issues",
     ) -> list[T]:
-        token = await self._token(project.repository, "issues")
+        token = await self._token(project.repository, scope)
         route = f"/repos/{project.repository}{path}"
         page = 1
         items: list[T] = []
@@ -474,7 +624,7 @@ class GitHub:
             raise _unexpected_response(mutation=mutation) from None
 
     async def list_issues(self, project: Project) -> list[Issue]:
-        return await self._issue_pages(
+        return await self._pages(
             project,
             "/issues",
             _parse_issue,
@@ -585,7 +735,7 @@ class GitHub:
         )
 
     async def list_issue_comments(self, project: Project, number: int) -> list[IssueComment]:
-        return await self._issue_pages(project, f"/issues/{number}/comments", _parse_issue_comment)
+        return await self._pages(project, f"/issues/{number}/comments", _parse_issue_comment)
 
     async def create_issue_comment(self, project: Project, number: int, body: str) -> IssueComment:
         return await self._issue_request(

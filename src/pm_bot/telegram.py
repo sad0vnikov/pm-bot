@@ -90,10 +90,12 @@ class TelegramError(ServiceError):
         *,
         retry_after: int | None = None,
         message_unchanged: bool = False,
+        status_code: int | None = None,
     ) -> None:
         super().__init__(detail)
         self.retry_after = retry_after
         self.message_unchanged = message_unchanged
+        self.status_code = status_code
 
 
 class TelegramAPI:
@@ -112,6 +114,7 @@ class TelegramAPI:
             raise TelegramError(
                 f"Telegram {method}: HTTP {response.status_code}",
                 retry_after=after if isinstance(after, int) else None,
+                status_code=response.status_code,
                 message_unchanged=response.status_code == 400
                 and str(data.get("description", "")).startswith(
                     "Bad Request: message is not modified"

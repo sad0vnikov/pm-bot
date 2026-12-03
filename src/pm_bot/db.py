@@ -2,7 +2,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pm_bot.domain import (
@@ -13,6 +13,7 @@ from pm_bot.domain import (
     Note,
     Operation,
     Project,
+    PullBatch,
     ReviewWork,
     Room,
 )
@@ -22,7 +23,8 @@ PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS projects (
     slug TEXT PRIMARY KEY, repository TEXT NOT NULL, branch TEXT NOT NULL,
-    issues_enabled INTEGER NOT NULL DEFAULT 1 CHECK (issues_enabled IN (0, 1))
+    issues_enabled INTEGER NOT NULL DEFAULT 1 CHECK (issues_enabled IN (0, 1)),
+    approval_required INTEGER NOT NULL DEFAULT 0 CHECK (approval_required IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS files (
     slug TEXT REFERENCES projects(slug), path TEXT NOT NULL, PRIMARY KEY (slug, path)
@@ -56,6 +58,24 @@ CREATE TABLE IF NOT EXISTS operations (
     created_at INTEGER NOT NULL, status TEXT NOT NULL, next_at INTEGER, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS operations_due ON operations(next_at) WHERE next_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS operations_pull ON operations(json_extract(payload, '$.pull_id'))
+    WHERE json_extract(payload, '$.pull_id') IS NOT NULL;
+CREATE TABLE IF NOT EXISTS pulls (
+    id TEXT PRIMARY KEY, project_slug TEXT NOT NULL REFERENCES projects(slug),
+    branch TEXT NOT NULL, base TEXT NOT NULL, number INTEGER,
+    state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'merged', 'closed')),
+    next_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_pull ON pulls(project_slug) WHERE state = 'active';
+CREATE INDEX IF NOT EXISTS pulls_due ON pulls(next_at) WHERE state = 'active';
+CREATE TABLE IF NOT EXISTS pull_notices (
+    pull_id TEXT NOT NULL REFERENCES pulls(id), binding_id TEXT NOT NULL,
+    chat INTEGER NOT NULL, thread INTEGER NOT NULL, part INTEGER NOT NULL,
+    filename TEXT NOT NULL, diff TEXT NOT NULL, caption TEXT NOT NULL, paths TEXT NOT NULL,
+    next_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (pull_id, binding_id, chat, thread, part)
+);
+CREATE INDEX IF NOT EXISTS pull_notices_due ON pull_notices(next_at);
 CREATE TABLE IF NOT EXISTS issue_commit_attempts (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     operation_id TEXT NOT NULL UNIQUE REFERENCES operations(id) ON DELETE CASCADE
@@ -129,6 +149,19 @@ class IssueLink:
     comment_pending: bool = False
 
 
+@dataclass(frozen=True)
+class PullNotice:
+    pull_id: str
+    binding_id: str
+    room: Room
+    part: int
+    filename: str
+    diff: str
+    caption: str
+    paths: tuple[str, ...]
+    attempts: int = 0
+
+
 class Store:
     def __init__(
         self, path: Path, *, update_interval_minutes: int = DEFAULT_UPDATE_INTERVAL_MINUTES
@@ -137,13 +170,24 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        if not any(
-            row["name"] == "issues_enabled"
-            for row in self.db.execute("PRAGMA table_info(projects)")
-        ):
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(projects)")}
+        if "issues_enabled" not in columns:
             self.db.execute(
                 "ALTER TABLE projects ADD COLUMN issues_enabled INTEGER NOT NULL"
                 " DEFAULT 1 CHECK (issues_enabled IN (0, 1))"
+            )
+        with self.db:
+            if "approval_required" not in columns:
+                self.db.execute(
+                    "ALTER TABLE projects ADD COLUMN approval_required INTEGER NOT NULL"
+                    " DEFAULT 0 CHECK (approval_required IN (0, 1))"
+                )
+            self.db.execute(
+                """UPDATE operations SET status = 'closed', next_at = NULL,
+                   payload = json_set(payload, '$.status', 'closed', '$.next_at', NULL,
+                                      '$.changes', json('{}'))
+                   WHERE status = 'pending' AND NOT COALESCE(
+                       json_extract(payload, '$.via_pull'), 0)"""
             )
 
     def close(self) -> None:
@@ -170,8 +214,198 @@ class Store:
             )
         )
         return Project(
-            row["slug"], row["repository"], row["branch"], paths, bool(row["issues_enabled"])
+            row["slug"],
+            row["repository"],
+            row["branch"],
+            paths,
+            bool(row["issues_enabled"]),
+            bool(row["approval_required"]),
         )
+
+    def set_approval_required(self, slug: str, enabled: bool) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE projects SET approval_required = ? WHERE slug = ?", (enabled, slug)
+            )
+            if not enabled:
+                self.db.execute(
+                    """UPDATE operations SET status = 'closed', next_at = NULL,
+                       payload = json_set(payload, '$.status', 'closed', '$.next_at', NULL,
+                                          '$.changes', json('{}'), '$.originals', json('{}'))
+                       WHERE status = 'pending' AND json_extract(payload, '$.binding_id') IN (
+                           SELECT id FROM bindings WHERE slug = ?)""",
+                    (slug,),
+                )
+
+    @staticmethod
+    def _pull(row: sqlite3.Row | None) -> PullBatch | None:
+        if row is None:
+            return None
+        return PullBatch(
+            row["id"],
+            row["project_slug"],
+            row["branch"],
+            row["base"],
+            row["number"],
+            row["state"],
+            row["attempts"],
+        )
+
+    def get_pull(self, pull_id: str) -> PullBatch | None:
+        return self._pull(
+            self.db.execute("SELECT * FROM pulls WHERE id = ?", (pull_id,)).fetchone()
+        )
+
+    def active_pull(self, slug: str) -> PullBatch | None:
+        return self._pull(
+            self.db.execute(
+                "SELECT * FROM pulls WHERE project_slug = ? AND state = 'active'", (slug,)
+            ).fetchone()
+        )
+
+    def start_pull(self, slug: str, base: str, now: int) -> PullBatch:
+        pull_id = uuid4().hex
+        with self.db:
+            self.db.execute(
+                "INSERT INTO pulls(id, project_slug, branch, base, next_at) VALUES (?, ?, ?, ?, ?)",
+                (pull_id, slug, f"pm-bot/{slug}/{pull_id}", base, now),
+            )
+        pull = self.get_pull(pull_id)
+        assert pull is not None
+        return pull
+
+    def due_pull(self, now: int) -> PullBatch | None:
+        return self._pull(
+            self.db.execute(
+                """SELECT * FROM pulls WHERE state = 'active' AND next_at <= ?
+               ORDER BY next_at, id LIMIT 1""",
+                (now,),
+            ).fetchone()
+        )
+
+    def defer_pull(
+        self, pull_id: str, next_at: int, *, number: int | None = None, attempts: int = 0
+    ) -> None:
+        with self.db:
+            self.db.execute(
+                """UPDATE pulls SET number = COALESCE(?, number), next_at = ?, attempts = ?
+                   WHERE id = ? AND state = 'active'""",
+                (number, next_at, attempts, pull_id),
+            )
+
+    def pull_operations(self, pull_id: str) -> list[Operation]:
+        return [
+            Operation.model_validate_json(row["payload"])
+            for row in self.db.execute(
+                """SELECT payload FROM operations WHERE json_extract(payload, '$.pull_id') = ?
+                   ORDER BY created_at, rowid""",
+                (pull_id,),
+            )
+        ]
+
+    def stage_pull_operation(self, op: Operation, pull: PullBatch, now: int) -> None:
+        with self.db:
+            self._save_operation(op)
+            self.db.execute(
+                "UPDATE pulls SET next_at = MIN(next_at, ?) WHERE id = ? AND state = 'active'",
+                (now, pull.id),
+            )
+
+    def finish_pull(
+        self,
+        pull: PullBatch,
+        number: int,
+        state: Literal["merged", "closed"],
+        operations: list[Operation],
+        notices: list[PullNotice],
+        now: int,
+    ) -> None:
+        with self.db:
+            changed = self.db.execute(
+                """UPDATE pulls SET state = ?, number = ? WHERE id = ? AND state = 'active'""",
+                (state, number, pull.id),
+            ).rowcount
+            if not changed:
+                return
+            for op in operations:
+                self._save_operation(op)
+            self.db.executemany(
+                """INSERT INTO pull_notices
+                   (pull_id, binding_id, chat, thread, part,
+                    filename, diff, caption, paths, next_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    (
+                        n.pull_id,
+                        n.binding_id,
+                        n.room.chat_id,
+                        n.room.thread_id,
+                        n.part,
+                        n.filename,
+                        n.diff,
+                        n.caption,
+                        json.dumps(n.paths),
+                        now,
+                    )
+                    for n in notices
+                ),
+            )
+            if state == "merged":
+                self.db.execute(
+                    """INSERT INTO issue_commit_watermarks (project_slug, sequence)
+                       SELECT ?, COALESCE(MAX(sequence), 0) FROM issue_commit_attempts
+                       WHERE TRUE ON CONFLICT(project_slug) DO UPDATE SET
+                           sequence = MAX(sequence, excluded.sequence)""",
+                    (pull.project_slug,),
+                )
+                self.db.execute(
+                    "DELETE FROM issue_jobs WHERE project_slug = ?", (pull.project_slug,)
+                )
+                self.db.execute(
+                    """INSERT INTO issue_jobs
+                       (project_slug, id, chat, thread, binding_id, created_at, next_at)
+                       SELECT slug, ?, 0, 0, '', ?, ? FROM projects
+                       WHERE slug = ? AND issues_enabled""",
+                    (f"pull:{pull.id}", now, now, pull.project_slug),
+                )
+
+    def due_pull_notice(self, now: int) -> PullNotice | None:
+        row = self.db.execute(
+            """SELECT * FROM pull_notices WHERE next_at <= ?
+               ORDER BY next_at, pull_id, chat, thread, part LIMIT 1""",
+            (now,),
+        ).fetchone()
+        if row is None:
+            return None
+        return PullNotice(
+            row["pull_id"],
+            row["binding_id"],
+            Room(row["chat"], row["thread"]),
+            row["part"],
+            row["filename"],
+            row["diff"],
+            row["caption"],
+            tuple(json.loads(row["paths"])),
+            row["attempts"],
+        )
+
+    def finish_pull_notice(self, notice: PullNotice, retry_at: int | None = None) -> None:
+        key = (
+            notice.pull_id,
+            notice.binding_id,
+            notice.room.chat_id,
+            notice.room.thread_id,
+            notice.part,
+        )
+        where = " WHERE pull_id = ? AND binding_id = ? AND chat = ? AND thread = ? AND part = ?"
+        with self.db:
+            if retry_at is None:
+                self.db.execute("DELETE FROM pull_notices" + where, key)
+            else:
+                self.db.execute(
+                    "UPDATE pull_notices SET next_at = ?, attempts = attempts + 1" + where,
+                    (retry_at, *key),
+                )
 
     def set_issues_enabled(self, slug: str, enabled: bool) -> bool:
         with self.db:
@@ -376,7 +610,10 @@ class Store:
             removed = self.db.execute("DELETE FROM bindings WHERE chat = ?", (chat,)).rowcount == 1
             if removed:
                 self.db.execute("DELETE FROM messages WHERE chat = ?", (chat,))
-                self.db.execute("DELETE FROM operations WHERE chat = ?", (chat,))
+                self.db.execute(
+                    "DELETE FROM operations WHERE chat = ? AND status <> 'staged'", (chat,)
+                )
+                self.db.execute("DELETE FROM pull_notices WHERE chat = ?", (chat,))
                 self.db.execute("DELETE FROM review_work WHERE chat = ?", (chat,))
             return removed
 
@@ -572,6 +809,12 @@ class Store:
     def save(self, op: Operation) -> None:
         with self.db:
             self._save_operation(op)
+
+    def replace_pull_operation(self, op: Operation, replacement: Operation | None) -> None:
+        with self.db:
+            self._save_operation(op)
+            if replacement is not None:
+                self._save_operation(replacement)
 
     def save_commit_attempt(self, op: Operation) -> None:
         assert op.status == "committing"

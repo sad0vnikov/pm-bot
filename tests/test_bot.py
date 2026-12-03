@@ -1,6 +1,6 @@
 import asyncio
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
@@ -15,8 +15,10 @@ from pm_bot.domain import (
     EditPlan,
     FileEdit,
     Note,
+    Operation,
     OutcomeUnknown,
     Project,
+    PullRequest,
     Replacement,
     Room,
     ServiceError,
@@ -85,11 +87,39 @@ class FakeGitHub:
         }
         self.heads = {repo: "base" for repo in self.snapshots}
         self.commits: list[tuple[str, str, str]] = []
+        self.branches: dict[tuple[str, str], str] = {}
+        self.parents: dict[tuple[str, str], str] = {}
+        self.pulls: dict[tuple[str, int], tuple[str, PullRequest]] = {}
+        self.merged_commits: dict[tuple[str, int], dict[str, str]] = {}
         self.timeout_after_commit = False
+        self.timeout_after_branch = False
+        self.timeout_after_pull = False
         self.conflict_once = False
+        self.before_commit: Callable[[], None] | None = None
 
     async def head(self, project: Project) -> str:
+        branch = await self.branch_head(project)
+        assert branch is not None
+        return branch
+
+    async def branch_head(self, project: Project) -> str | None:
+        if project.branch.startswith("pm-bot/"):
+            return self.branches.get((project.repository, project.branch))
         return self.heads[project.repository]
+
+    async def create_branch(self, project: Project, base: str) -> None:
+        key = (project.repository, project.branch)
+        assert key not in self.branches
+        self.branches[key] = base
+        if self.timeout_after_branch:
+            self.timeout_after_branch = False
+            raise OutcomeUnknown("Branch response lost")
+
+    def set_head(self, project: Project, sha: str) -> None:
+        if project.branch.startswith("pm-bot/"):
+            self.branches[project.repository, project.branch] = sha
+        else:
+            self.heads[project.repository] = sha
 
     async def read(self, project: Project, sha: str, paths: list[str]) -> dict[str, str | None]:
         snapshot = self.snapshots[project.repository][sha]
@@ -99,34 +129,104 @@ class FakeGitHub:
         self, project: Project, base: str, operation_id: str, changes: dict[str, str]
     ) -> str:
         repository = project.repository
+        if self.before_commit is not None:
+            action, self.before_commit = self.before_commit, None
+            action()
         if self.conflict_once:
             self.conflict_once = False
             self.snapshots[repository]["external"] = {
                 **self.snapshots[repository][base],
                 "authors.md": "Правка коллеги\n",
+                REQUIREMENTS: "# Правка коллеги\nСрок — TBD.\n",
             }
-            self.heads[repository] = "external"
-        if self.heads[repository] != base:
+            self.parents[repository, "external"] = base
+            self.set_head(project, "external")
+        if await self.branch_head(project) != base:
             raise Conflict("Changed branch")
         sha = f"commit-{len(self.commits) + 1}"
         self.snapshots[repository][sha] = {**self.snapshots[repository][base], **changes}
         self.commits.append((repository, operation_id, sha))
-        self.heads[repository] = sha
+        self.parents[repository, sha] = base
+        self.set_head(project, sha)
         if self.timeout_after_commit:
             self.timeout_after_commit = False
             raise OutcomeUnknown("Response lost")
         return sha
 
     async def lookup(self, project: Project, base: str, operation_id: str) -> CommitLookup:
+        head = await self.head(project)
+        history = self.history(project.repository, head)
         found = next(
             (
                 sha
                 for repo, key, sha in self.commits
-                if repo == project.repository and key == operation_id
+                if repo == project.repository and key == operation_id and sha in history
             ),
             None,
         )
-        return CommitLookup(found, True, self.heads[project.repository])
+        return CommitLookup(found, base in history, head)
+
+    def history(self, repo: str, sha: str) -> list[str]:
+        chain = [sha]
+        while (repo, sha) in self.parents:
+            sha = self.parents[repo, sha]
+            chain.append(sha)
+        return chain
+
+    async def find_pull(self, project: Project, branch: str) -> PullRequest | None:
+        return next(
+            (
+                pr
+                for (repo, _), (ref, pr) in self.pulls.items()
+                if repo == project.repository and ref == branch
+            ),
+            None,
+        )
+
+    async def get_pull(self, project: Project, number: int, branch: str) -> PullRequest:
+        stored_branch, pr = self.pulls[project.repository, number]
+        assert stored_branch == branch
+        return pr
+
+    async def create_pull(self, project: Project, branch: str) -> PullRequest:
+        assert await self.find_pull(project, branch) is None
+        number = len(self.pulls) + 1
+        pr = PullRequest(number, "open", self.branches[project.repository, branch])
+        self.pulls[project.repository, number] = (branch, pr)
+        if self.timeout_after_pull:
+            self.timeout_after_pull = False
+            raise OutcomeUnknown("PR response lost")
+        return pr
+
+    async def pull_commits(self, project: Project, number: int) -> dict[str, str]:
+        return self.merged_commits[project.repository, number]
+
+    async def includes_commit(self, project: Project, commit: str, tip: str) -> bool:
+        return commit in self.history(project.repository, tip)
+
+    def resolve_pull(
+        self,
+        repo: str,
+        number: int,
+        state: Literal["merged", "closed"] = "merged",
+        method: Literal["merge", "squash", "rebase"] = "merge",
+    ) -> None:
+        branch, pr = self.pulls[repo, number]
+        tip = self.branches[repo, branch]
+        if state == "closed":
+            self.pulls[repo, number] = (branch, replace(pr, state=state, head=tip))
+            return
+        chain = set(self.history(repo, tip)) - set(self.history(repo, self.heads[repo]))
+        sha = f"{method}-{number}"
+        self.snapshots[repo][sha] = self.snapshots[repo][tip].copy()
+        self.parents[repo, sha] = tip if method == "merge" else self.heads[repo]
+        self.heads[repo] = sha
+        self.merged_commits[repo, number] = {
+            commit: f"PM-Bot-Operation: {op_id}"
+            for repository, op_id, commit in self.commits
+            if repository == repo and commit in chain
+        }
+        self.pulls[repo, number] = (branch, replace(pr, state=state, head=tip, merge_commit=sha))
 
 
 class FakeEditor:
@@ -196,8 +296,28 @@ class LimitedReviewEditor(FakeEditor):
         return decision
 
 
+class AppendEditor(FakeEditor):
+    async def edit(
+        self, decision: Decision, request: str, notes: list[Note], originals: dict[str, str | None]
+    ) -> EditPlan:
+        original = originals[REQUIREMENTS]
+        assert original is not None
+        line = request or notes[-1].text
+        return EditPlan(
+            explanation="Зафиксировано решение",
+            files=[
+                FileEdit(
+                    path=REQUIREMENTS,
+                    new_file=None,
+                    replacements=[Replacement(before=original, after=original + line + "\n")],
+                )
+            ],
+        )
+
+
 class Scenario:
     def __init__(self, path: Path) -> None:
+        self.database = path
         self.store = Store(path)
         self.telegram = FakeTelegram()
         self.github = FakeGitHub()
@@ -215,6 +335,10 @@ class Scenario:
             bind_admin_username="lead_pm",
             clock=lambda: self.time,
         )
+
+    def reopen(self) -> None:
+        self.store.close()
+        self.store = self.bot.store = self.bot.pulls.store = Store(self.database)
 
     def update(
         self,
@@ -283,13 +407,40 @@ class Scenario:
         assert answered_id == callback_id
         return text
 
-    async def setup_chats(self) -> None:
+    async def setup_chats(self, *, approval: bool = False) -> None:
         for name in ("alpha", "gamma"):
             await self.say(PRIVATE, f"/project_create {name} org/{name} main", user_id=42)
             await self.say(PRIVATE, f"/project_file_add {name} {REQUIREMENTS}", user_id=42)
         await self.say(PRIVATE, f"/project_file_add alpha {CHECKLIST}", user_id=42)
         for room, project in ((ALPHA, "alpha"), (BETA, "alpha"), (GAMMA, "gamma")):
             await self.say(room, f"/bind {project}", username="Lead_PM")
+        if approval:
+            await self.say(PRIVATE, "/project_approval alpha on", user_id=42)
+
+    async def merge(self, project: str = "alpha") -> int:
+        await self.bot.poll_pulls(self.time)
+        pull = self.store.active_pull(project)
+        assert pull is not None and pull.number is not None
+        self.github.resolve_pull(f"org/{project}", pull.number)
+        self.time += 60
+        await self.bot.poll_pulls(self.time)
+        return pull.number
+
+    async def legacy_update(self, room: Room) -> Operation:
+        update = self.update(room, "/update Зафиксируй срок")
+        binding = self.store.binding(room)
+        assert binding is not None
+        note = Note(update.update_id, "Зафиксируй срок", update.update_id, self.time, None, 72)
+        op = await self.bot.prepare(
+            binding, f"legacy-{update.update_id}", "explicit", [update.update_id], notes=[note]
+        )
+        assert op is not None
+        op.via_pull = False
+        op.originals = {}
+        op.attempts = 1
+        self.store.save_commit_attempt(op)
+        await self.github.commit(binding.project, op.base, op.id, op.changes)
+        return op
 
     async def due(self) -> str:
         operation = self.store.due_operation(self.time)
@@ -398,11 +549,11 @@ async def test_manual_issue_sync_needs_an_enabled_project_and_private_operator(
 
 @pytest.mark.parametrize("flow", ["update", "review"])
 @pytest.mark.parametrize("enabled", [True, False])
-async def test_issue_job_is_queued_only_after_a_confirmed_document_commit(
+async def test_issue_job_is_queued_only_after_a_confirmed_merge(
     scenario: Scenario, flow: Literal["update", "review"], enabled: bool
 ) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=flow == "review")
     if not enabled:
         await s.say(PRIVATE, "/project_issues alpha off", user_id=42)
     if flow == "review":
@@ -416,10 +567,12 @@ async def test_issue_job_is_queued_only_after_a_confirmed_document_commit(
         await s.say(ALPHA, "/update Зафиксируй срок")
 
     [(_, op_id, _)] = s.github.commits
+    assert s.store.due_issue_job(s.time) is None
+    await s.merge()
     job = s.store.due_issue_job(s.time)
     if enabled:
         assert job is not None
-        assert (job.id, job.project_slug, job.room) == (op_id, "alpha", ALPHA)
+        assert job.id.startswith("pull:") and job.project_slug == "alpha"
         s.store.finish_issue_job(job)
     else:
         assert job is None
@@ -440,16 +593,10 @@ async def test_shared_repository_independent_chat_context_and_delivery(scenario:
     await s.say(GAMMA, "Подробность гаммы")
     update = await s.say(ALPHA, "/update Зафиксируй срок")
     await s.bot.handle(update)
-    [(repository, op_id, sha)] = s.github.commits
+    [(repository, op_id, _)] = s.github.commits
     assert repository == "org/alpha"
-    assert s.telegram.messages[-1][1].startswith("Документы обновлены")
-    assert f"https://github.com/org/alpha/commit/{sha}" in s.telegram.messages[-1][1]
-    assert f"/resend {op_id}" in s.telegram.messages[-1][1]
     assert not s.telegram.captions
     assert not s.telegram.documents
-    await s.say(ALPHA, f"/resend {op_id}")
-    assert {room for room, _, _, _ in s.telegram.documents} == {ALPHA}
-    assert {path for _, path, _, _ in s.telegram.documents} == {REQUIREMENTS, CHECKLIST}
     assert "Чужая тема" not in s.editor.calls[-1][2]
     await s.say(BETA, "/update Проверь срок")
     assert "пятница" in (s.editor.originals[-1][REQUIREMENTS] or "")
@@ -458,6 +605,15 @@ async def test_shared_repository_independent_chat_context_and_delivery(scenario:
     assert s.editor.originals[-1] == {REQUIREMENTS: "# Оплата\n"}
     assert "Подробность гаммы" in s.editor.calls[-1][2]
     assert len(s.github.commits) == 1
+    assert s.github.heads["org/alpha"] == "base"
+    await s.merge()
+    await s.say(ALPHA, f"/resend {op_id}")
+    assert {room for room, _, _, _ in s.telegram.documents} == {ALPHA}
+    assert {path for _, path, _, _ in s.telegram.documents} == {
+        REQUIREMENTS,
+        CHECKLIST,
+        "pr-1.diff",
+    }
 
 
 async def test_reply_and_mention_with_utf16_offsets(scenario: Scenario) -> None:
@@ -475,7 +631,7 @@ async def test_reply_and_mention_with_utf16_offsets(scenario: Scenario) -> None:
 
 async def test_proactive_approval_rejection_and_chat_scope(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     await s.say(ALPHA, "Может, пятница?")
     s.time += 3599
     assert s.store.due_room(s.time) is None
@@ -502,7 +658,7 @@ async def test_proactive_approval_rejection_and_chat_scope(scenario: Scenario) -
 
 async def test_hourly_batch_and_approval_after_newer_proposal(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     await s.say(ALPHA, "решили: срок — пятница")
     for i in range(120):
         s.time += 20
@@ -527,7 +683,7 @@ async def test_hourly_batch_and_approval_after_newer_proposal(scenario: Scenario
 
 async def test_manual_review_uses_recent_messages_and_requires_approval(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     old = await s.say(ALPHA, "Сообщение из предыдущего часа")
     s.time += 3601
     await s.say(Room(ALPHA.chat_id, 13), "Сообщение из другой темы")
@@ -554,7 +710,7 @@ async def test_manual_review_uses_recent_messages_and_requires_approval(scenario
 @pytest.mark.parametrize("manual", [False, True])
 async def test_oversized_review_splits_into_proposals(scenario: Scenario, manual: bool) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     text = "решили: срок — пятница"
     editor = LimitedReviewEditor(2 * len(text))
     s.bot.editor = editor
@@ -579,7 +735,7 @@ async def test_oversized_review_splits_into_proposals(scenario: Scenario, manual
 
 async def test_review_trims_auxiliary_context_before_splitting(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     old = await s.say(ALPHA, "Длинное предыдущее обсуждение. " * 20)
     s.time += s.store.update_interval_seconds
     await s.bot.review(ALPHA)
@@ -605,7 +761,7 @@ async def test_review_trims_auxiliary_context_before_splitting(scenario: Scenari
 
 async def test_review_proposal_can_replan_with_trimmed_context(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     await s.say(ALPHA, "Длинное предыдущее обсуждение. " * 20)
     s.time += s.store.update_interval_seconds
     await s.bot.review(ALPHA)
@@ -631,7 +787,7 @@ async def test_review_retains_oversized_message_and_processes_other_messages(
     scenario: Scenario,
 ) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     text = "решили: срок — пятница"
     s.bot.editor = LimitedReviewEditor(len(text))
     first = await s.say(ALPHA, text)
@@ -662,7 +818,7 @@ async def test_review_retains_oversized_message_and_processes_other_messages(
 
 async def test_review_retains_batch_whose_plan_is_invalid(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     text = "решили: срок — пятница"
     editor = LimitedReviewEditor(4 * len(text))
     s.bot.editor = editor
@@ -692,7 +848,7 @@ async def test_review_keeps_confirmation_context_across_split_and_restart(
     scenario: Scenario, tmp_path: Path, half_width: int
 ) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     question, answer = "Срок на пятницу?", "Подтверждаю"
     budget = 2 if half_width == 2 else half_width + 1
 
@@ -729,7 +885,7 @@ async def test_review_keeps_confirmation_context_across_split_and_restart(
     assert s.store.review_work(ALPHA) is not None
 
     s.store.close()
-    s.store = s.bot.store = Store(tmp_path / "bot.sqlite3")
+    s.store = s.bot.store = s.bot.pulls.store = Store(tmp_path / "bot.sqlite3")
     await s.finish_ready_review()
     proposal = s.store.operation(await s.due())
     assert proposal and proposal.trigger_ids[0] == second.update_id
@@ -807,7 +963,7 @@ async def test_approval_reply_uses_the_replied_proposal_in_the_same_topic(
     scenario: Scenario,
 ) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     await s.decision()
     proposal = await s.decision()
     reply = {"message_id": s.telegram.last_document_id}
@@ -821,14 +977,14 @@ async def test_approval_reply_uses_the_replied_proposal_in_the_same_topic(
     message_count = len(s.telegram.messages)
     await s.say(ALPHA, "/approve@docsbot", reply=reply)
     assert len(s.telegram.messages) == message_count
-    assert "Документы обновлены" in s.telegram.captions[ALPHA, reply["message_id"]]
+    assert "Правка согласована" in s.telegram.captions[ALPHA, reply["message_id"]]
     await s.say(ALPHA, "/approve", reply=reply)
     assert [operation for _, operation, _ in s.github.commits] == [proposal]
 
 
 async def test_approval_reply_accepts_old_proposals_only_from_the_bot(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     proposal = await s.decision()
     reply = {
         "message_id": 456,
@@ -842,12 +998,12 @@ async def test_approval_reply_accepts_old_proposals_only_from_the_bot(scenario: 
 
     await s.say(ALPHA, "/approve", reply={**reply, "from": {"id": BOT_ID, "is_bot": True}})
     assert [operation for _, operation, _ in s.github.commits] == [proposal]
-    assert "Документы обновлены" in s.telegram.captions[ALPHA, 456]
+    assert "Правка согласована" in s.telegram.captions[ALPHA, 456]
 
 
 async def test_proposal_buttons_update_the_original_diff(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     rejected = await s.decision()
     rejected_message = s.telegram.last_document_id
     proposal = await s.decision()
@@ -867,52 +1023,50 @@ async def test_proposal_buttons_update_the_original_diff(scenario: Scenario) -> 
     assert await s.click(ALPHA, proposal_message, buttons[0][1]) == ""
     assert [operation for _, operation, _ in s.github.commits] == [proposal]
     caption = s.telegram.captions[ALPHA, proposal_message]
-    assert "Документы обновлены" in caption
-    assert "https://github.com/org/alpha/commit/commit-1" in caption
-    assert f"/resend {proposal}" in caption
+    assert "Правка согласована" in caption
     assert (ALPHA, proposal_message) not in s.telegram.keyboards
     assert len(s.telegram.messages) == message_count
     assert [path for _, path, _, _ in s.telegram.documents] == [
         f"{rejected}.diff",
         f"{proposal}.diff",
     ]
+    await s.merge()
     await s.say(ALPHA, f"/resend {proposal}")
     assert [path for _, path, _, _ in s.telegram.documents[-2:]] == [CHECKLIST, REQUIREMENTS]
     assert await s.click(ALPHA, proposal_message, buttons[0][1])
     assert len(s.github.commits) == 1
 
 
-async def test_button_approval_updates_caption_after_commit_recovery(scenario: Scenario) -> None:
+async def test_button_approval_recovers_a_timed_out_commit(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     proposal = await s.decision()
     message_id = s.telegram.last_document_id
     s.github.timeout_after_commit = True
     assert await s.click(ALPHA, message_id, f"approve:{proposal}") == ""
-    assert (ALPHA, message_id) not in s.telegram.captions
-    s.time += 10
+    assert "Правка согласована" in s.telegram.captions[ALPHA, message_id]
+    s.time += 60
     assert proposal == await s.due()
-    assert "Документы обновлены" in s.telegram.captions[ALPHA, message_id]
     assert len(s.github.commits) == 1
     assert [path for _, path, _, _ in s.telegram.documents] == [f"{proposal}.diff"]
 
 
-async def test_approval_preserves_commit_link_if_the_diff_cannot_be_edited(
+async def test_approval_acknowledges_by_message_if_the_diff_cannot_be_edited(
     scenario: Scenario,
 ) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     proposal = await s.decision()
     s.telegram.fail_caption = True
 
     await s.say(ALPHA, f"/approve {proposal}")
-    assert "https://github.com/org/alpha/commit/commit-1" in s.telegram.messages[-1][1]
+    assert "Правка согласована" in s.telegram.messages[-1][1]
     assert [path for _, path, _, _ in s.telegram.documents] == [f"{proposal}.diff"]
 
 
 async def test_unbind_discards_context_and_pending_operations(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     proposal = await s.decision()
     await s.say(ALPHA, "/unbind", username="lead_pm")
     await s.say(ALPHA, "/bind gamma", username="lead_pm")
@@ -947,7 +1101,7 @@ async def test_explicit_replans_on_conflict(scenario: Scenario) -> None:
 
 async def test_proactive_conflict_requires_fresh_approval(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     first = await s.decision()
     original_message = s.telegram.last_document_id
     s.github.conflict_once = True
@@ -970,11 +1124,12 @@ async def test_recovers_github_timeout_and_resends_from_original_commit(scenario
     await s.say(ALPHA, "/update Зафиксируй срок")
     assert len(s.github.commits) == 1
     assert not s.telegram.documents
-    s.time += 10
+    s.time += 60
     op_id = await s.due()
     assert op_id is not None
     assert not s.telegram.documents
-    assert f"/resend {op_id}" in s.telegram.messages[-1][1]
+    await s.merge()
+    s.telegram.documents.clear()
     s.github.heads["org/alpha"] = "base"
     await s.say(BETA, f"/resend {op_id}")
     assert not s.telegram.documents
@@ -1003,11 +1158,8 @@ async def test_recovers_github_timeout_and_resends_from_original_commit(scenario
 async def test_resend_recovers_an_uncertain_commit_and_sends_files(scenario: Scenario) -> None:
     s = scenario
     await s.setup_chats()
-    s.github.timeout_after_commit = True
-    await s.say(ALPHA, "/update Зафиксируй срок")
-    [(_, op_id, _)] = s.github.commits
-    op = s.store.operation(op_id)
-    assert op is not None
+    op = await s.legacy_update(ALPHA)
+    op_id = op.id
     await s.bot.uncertain(op)
     assert not s.telegram.documents
     assert s.store.due_issue_job(s.time) is None
@@ -1022,11 +1174,8 @@ async def test_resend_recovers_an_uncertain_commit_and_sends_files(scenario: Sce
 async def test_resend_of_an_older_commit_keeps_issue_job_in_newer_room(scenario: Scenario) -> None:
     s = scenario
     await s.setup_chats()
-    s.github.timeout_after_commit = True
-    await s.say(ALPHA, "/update Зафиксируй срок")
+    old = await s.legacy_update(ALPHA)
     [(_, old_id, old_sha)] = s.github.commits
-    old = s.store.operation(old_id)
-    assert old is not None
     await s.bot.uncertain(old)
 
     s.github.snapshots["org/alpha"]["external"] = {
@@ -1034,12 +1183,13 @@ async def test_resend_of_an_older_commit_keeps_issue_job_in_newer_room(scenario:
         REQUIREMENTS: "# Второе решение\nСрок — TBD.\n",
     }
     s.github.heads["org/alpha"] = "external"
-    await s.say(BETA, "/update Зафиксируй второй срок")
-    [_, (_, new_id, _)] = s.github.commits
+    s.github.parents["org/alpha", "external"] = old_sha
+    new = await s.legacy_update(BETA)
+    await s.bot.resume(new)
 
     await s.say(ALPHA, f"/resend {old_id}")
     job = s.store.due_issue_job(s.time)
-    assert job is not None and job.id == new_id and job.room == BETA
+    assert job is not None and job.id == new.id and job.room == BETA
     assert [(room, path) for room, path, _, _ in s.telegram.documents] == [
         (ALPHA, CHECKLIST),
         (ALPHA, REQUIREMENTS),
@@ -1049,11 +1199,8 @@ async def test_resend_of_an_older_commit_keeps_issue_job_in_newer_room(scenario:
 async def test_resend_recovers_legacy_commit_after_an_external_change(scenario: Scenario) -> None:
     s = scenario
     await s.setup_chats()
-    s.github.timeout_after_commit = True
-    await s.say(ALPHA, "/update Зафиксируй срок")
+    op = await s.legacy_update(ALPHA)
     [(_, op_id, sha)] = s.github.commits
-    op = s.store.operation(op_id)
-    assert op is not None
     await s.bot.uncertain(op)
     with s.store.db:
         s.store.db.execute("DELETE FROM issue_commit_attempts WHERE operation_id = ?", (op_id,))
@@ -1062,6 +1209,7 @@ async def test_resend_recovers_legacy_commit_after_an_external_change(scenario: 
         "authors.md": "Правка коллеги\n",
     }
     s.github.heads["org/alpha"] = "external"
+    s.github.parents["org/alpha", "external"] = sha
 
     await s.say(ALPHA, f"/resend {op_id}")
 
@@ -1072,7 +1220,7 @@ async def test_resend_recovers_legacy_commit_after_an_external_change(scenario: 
 
 async def test_proposal_after_edit_needs_new_evidence(scenario: Scenario) -> None:
     s = scenario
-    await s.setup_chats()
+    await s.setup_chats(approval=True)
     proposal = await s.decision()
     op = s.store.operation(proposal)
     assert op
@@ -1114,3 +1262,209 @@ async def test_worker_handles_durable_update_and_acks_without_duplicate_commit(
             await task
     assert len(s.github.commits) == 1
     assert not s.telegram.documents
+
+
+@pytest.mark.parametrize("method", ["merge", "squash", "rebase"])
+async def test_default_batches_updates_and_delivers_each_topics_diff_after_merge(
+    scenario: Scenario, method: Literal["merge", "squash", "rebase"]
+) -> None:
+    s = scenario
+    await s.setup_chats()
+    s.bot.editor = AppendEditor()
+    other_topic = Room(ALPHA.chat_id, 13)
+    s.telegram.messages.clear()
+
+    await s.say(ALPHA, "/update Альфа изменит срок")
+    await s.bot.poll_pulls(s.time)
+    await s.say(other_topic, "решили: бета добавит проверку")
+    await s.say(other_topic, "/review")
+    await s.due()
+    await s.say(BETA, "решили: гамма обновит отчёт")
+    s.time += s.store.update_interval_seconds
+    await s.bot.review(BETA)
+    await s.due()
+    await s.bot.poll_pulls(s.time)
+    assert len(s.github.commits) == 3 and len(s.github.pulls) == 1
+    assert s.github.heads["org/alpha"] == "base"
+    assert not s.telegram.messages and not s.telegram.documents
+    assert s.store.due_issue_job(s.time) is None
+
+    branch, _ = s.github.pulls["org/alpha", 1]
+    s.github.resolve_pull("org/alpha", 1, method=method)
+    del s.github.branches["org/alpha", branch]
+    s.time += 60
+    for _ in range(5):
+        await s.bot.poll_pulls(s.time)
+    changed = {
+        ALPHA: "Альфа изменит срок",
+        other_topic: "решили: бета добавит проверку",
+        BETA: "решили: гамма обновит отчёт",
+    }
+    assert len(s.telegram.documents) == 3
+    for room, path, diff, caption in s.telegram.documents:
+        assert path == "pr-1.diff" and caption is not None
+        assert "https://github.com/org/alpha/pull/1" in caption
+        assert f"+{changed[room]}\n" in diff
+        assert {text for text in changed.values() if text in diff} == {changed[room]}
+    assert s.store.due_issue_job(s.time) is not None
+
+    await s.say(ALPHA, "/update Добавь новое решение")
+    await s.bot.poll_pulls(s.time)
+    new_branch, pr = s.github.pulls["org/alpha", 2]
+    assert pr.state == "open" and new_branch != branch
+    assert s.github.parents["org/alpha", "commit-4"] == f"{method}-1"
+    assert len(s.telegram.documents) == 3
+
+
+async def test_operator_can_toggle_approval_and_it_applies_to_explicit_updates(
+    scenario: Scenario,
+) -> None:
+    s = scenario
+    await s.setup_chats()
+    await s.say(ALPHA, "/project_approval alpha on", user_id=42)
+    await s.say(PRIVATE, "/project_approval alpha on", user_id=72)
+    assert "доступна оператору" in s.telegram.messages[-1][1]
+    await s.say(PRIVATE, "/project_approval alpha", user_id=42)
+    assert "выключено" in s.telegram.messages[-1][1]
+
+    await s.say(PRIVATE, "/project_approval alpha on", user_id=42)
+    await s.say(ALPHA, "/update Зафиксируй срок")
+    [(room, filename, _, _)] = s.telegram.documents
+    assert room == ALPHA
+    proposal_id = filename.removesuffix(".diff")
+    assert not s.github.commits
+
+    await s.say(PRIVATE, "/project_approval alpha off", user_id=42)
+    await s.say(ALPHA, f"/approve {proposal_id}")
+    assert not s.github.commits
+    assert "закрыто" in s.telegram.messages[-1][1]
+    await s.say(ALPHA, "/update Зафиксируй срок")
+    assert len(s.github.commits) == 1 and len(s.telegram.documents) == 1
+
+
+async def test_restart_after_creating_ref_and_after_creating_pr(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    s.github.timeout_after_branch = True
+    await s.say(ALPHA, "/update Зафиксируй срок")
+    [branch] = s.github.branches
+    assert not s.github.commits
+    s.reopen()
+    s.time += 60
+    await s.due()
+    assert list(s.github.branches) == [branch] and len(s.github.commits) == 1
+
+    s.github.timeout_after_pull = True
+    await s.bot.poll_pulls(s.time)
+    assert len(s.github.pulls) == 1
+    pull = s.store.active_pull("alpha")
+    assert pull is not None and pull.number is None
+    s.reopen()
+    s.github.resolve_pull("org/alpha", 1, method="squash")
+    s.time += 60
+    await s.bot.poll_pulls(s.time)
+    assert s.store.active_pull("alpha") is None
+    assert len(s.github.pulls) == len(s.telegram.documents) == 1
+
+
+@pytest.mark.parametrize("commit_in_merge", [False, True])
+async def test_merge_while_bot_is_committing(scenario: Scenario, commit_in_merge: bool) -> None:
+    s = scenario
+    await s.setup_chats()
+    s.bot.editor = AppendEditor()
+    await s.say(ALPHA, "/update Первая правка")
+    await s.bot.poll_pulls(s.time)
+    if not commit_in_merge:
+        s.github.before_commit = lambda: s.github.resolve_pull("org/alpha", 1, method="squash")
+    s.github.timeout_after_commit = commit_in_merge
+    await s.say(BETA, "/update Вторая правка")
+    if commit_in_merge:
+        s.github.resolve_pull("org/alpha", 1, method="squash")
+        branch, _ = s.github.pulls["org/alpha", 1]
+        del s.github.branches["org/alpha", branch]
+    s.reopen()
+    s.time += 60
+    await s.bot.poll_pulls(s.time)
+    await s.bot.poll_pulls(s.time)
+    assert s.store.active_pull("alpha") is None
+    if commit_in_merge:
+        assert {(room, path) for room, path, _, _ in s.telegram.documents} == {
+            (ALPHA, "pr-1.diff"),
+            (BETA, "pr-1.diff"),
+        }
+        assert len(s.github.commits) == 2 and s.store.due_operation(s.time) is None
+    else:
+        assert [room for room, _, _, _ in s.telegram.documents] == [ALPHA]
+        await s.due()
+        await s.bot.poll_pulls(s.time)
+        assert s.github.parents["org/alpha", "commit-3"] == "squash-1"
+        s.github.resolve_pull("org/alpha", 2)
+        s.time += 60
+        await s.bot.poll_pulls(s.time)
+        assert [(room, path) for room, path, _, _ in s.telegram.documents] == [
+            (ALPHA, "pr-1.diff"),
+            (BETA, "pr-2.diff"),
+        ]
+
+
+async def test_closed_pr_is_not_reported_and_next_edit_starts_fresh(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    s.bot.editor = AppendEditor()
+    await s.say(ALPHA, "/update Отклонённая правка")
+    await s.bot.poll_pulls(s.time)
+    s.github.resolve_pull("org/alpha", 1, "closed")
+    s.time += 60
+    await s.bot.poll_pulls(s.time)
+    assert not s.telegram.documents and s.store.due_issue_job(s.time) is None
+
+    await s.say(BETA, "/update Другая правка")
+    await s.bot.poll_pulls(s.time)
+    assert s.github.parents["org/alpha", "commit-2"] == "base"
+    _, pr = s.github.pulls["org/alpha", 2]
+    assert pr.state == "open"
+
+
+async def test_retries_diff_delivery_after_restart_and_checks_binding(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    s.bot.editor = AppendEditor()
+    await s.say(ALPHA, "/update Правка для альфы")
+    await s.say(BETA, "/update Правка прежней привязки")
+    await s.say(BETA, "/unbind", username="lead_pm")
+    await s.say(BETA, "/bind alpha", username="lead_pm")
+    await s.say(BETA, "/update Правка новой привязки")
+    s.telegram.fail_file = "pr-1.diff"
+    await s.merge()
+    assert not s.telegram.documents
+    s.reopen()
+    s.telegram.fail_file = None
+    s.time += 60
+    for _ in range(5):
+        await s.bot.poll_pulls(s.time)
+    assert {room for room, _, _, _ in s.telegram.documents} == {ALPHA, BETA}
+    assert len(s.telegram.documents) == 2
+    [beta] = [diff for room, _, diff, _ in s.telegram.documents if room == BETA]
+    assert "+Правка новой привязки" in beta and "Правка прежней привязки" not in beta
+
+
+async def test_restart_closes_legacy_pending_and_never_writes_legacy_commit(
+    scenario: Scenario,
+) -> None:
+    s = scenario
+    await s.setup_chats(approval=True)
+    proposal = await s.decision()
+    op = s.store.operation(proposal)
+    assert op is not None
+    op.via_pull = False
+    s.store.save(op)
+    s.store.save(
+        op.model_copy(
+            update={"id": "legacy-direct", "status": "committing", "next_at": s.time, "attempts": 0}
+        )
+    )
+    s.reopen()
+    closed = s.store.operation(proposal)
+    assert closed is not None and closed.status == "closed"
+    assert await s.due() == "legacy-direct"
+    assert not s.github.commits and not s.github.branches

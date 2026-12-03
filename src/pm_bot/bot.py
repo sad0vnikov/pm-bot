@@ -18,7 +18,6 @@ from pm_bot.domain import (
     EditPlan,
     Note,
     Operation,
-    OutcomeUnknown,
     Project,
     ReviewPart,
     ReviewWork,
@@ -28,12 +27,19 @@ from pm_bot.domain import (
     apply_edits,
     validate_path,
 )
-from pm_bot.github import CommitLookup, branch_name, repository_name
+from pm_bot.github import branch_name, repository_name
 from pm_bot.model import EditorContextTooLarge
-from pm_bot.telegram import CallbackQuery, Message, RepliedMessage, Update
+from pm_bot.pulls import PullGitHub, Pulls, retry_delay
+from pm_bot.telegram import CallbackQuery, Message, RepliedMessage, TelegramError, Update
 
 log = logging.getLogger(__name__)
-ADMIN_COMMANDS = {"project_create", "project_file_add", "project_file_remove", "project_issues"}
+ADMIN_COMMANDS = {
+    "project_create",
+    "project_file_add",
+    "project_file_remove",
+    "project_issues",
+    "project_approval",
+}
 PROPOSAL_COMMANDS = {"approve", "reject", "resend"}
 MAX_ATTEMPTS = 3
 SUMMARY = "@summary"
@@ -56,18 +62,6 @@ class Messenger(Protocol):
         caption: str | None = None,
         buttons: tuple[tuple[str, str], ...] = (),
     ) -> int: ...
-
-
-class Documents(Protocol):
-    async def head(self, project: Project) -> str: ...
-
-    async def read(self, project: Project, sha: str, paths: list[str]) -> dict[str, str | None]: ...
-
-    async def commit(
-        self, project: Project, base: str, operation_id: str, changes: dict[str, str]
-    ) -> str: ...
-
-    async def lookup(self, project: Project, base: str, operation_id: str) -> CommitLookup: ...
 
 
 class Editor(Protocol):
@@ -120,7 +114,7 @@ class Bot:
         self,
         store: Store,
         messenger: Messenger,
-        documents: Documents,
+        documents: PullGitHub,
         editor: Editor,
         *,
         username: str,
@@ -132,6 +126,7 @@ class Bot:
         self.store = store
         self.messenger = messenger
         self.documents = documents
+        self.pulls = Pulls(store, documents)
         self.editor = editor
         self.username = username
         self.telegram_id = telegram_id
@@ -210,9 +205,9 @@ class Bot:
                 await self.tell(
                     room,
                     "В группе используйте /update для правки документов. "
-                    "Команда /review проверяет недавнюю переписку и предлагает правку. "
+                    "Команда /review проверяет недавнюю переписку. "
                     "Оператор настраивает проект командами /project_create, "
-                    "/project_file_add, /project_file_remove и /project_issues. "
+                    "/project_file_add, /project_file_remove, /project_approval и /project_issues. "
                     "Для ручной сверки используйте /project_issues <проект> sync.",
                 )
             elif command in ADMIN_COMMANDS:
@@ -233,9 +228,8 @@ class Bot:
                 room,
                 "Используйте /update <правка> или ответьте на сообщение командой /update. "
                 "Команда /review проверяет недавнюю переписку в этой теме. "
-                "Нажмите ✅, чтобы принять предложение, или ❌, чтобы отклонить. "
-                "Также можно ответить /approve на сообщение с .diff "
-                "или отправить /approve <id> либо /reject <id>.",
+                "Правки попадают в GitHub PR. После его слияния в этой теме появится дифф. "
+                "Если в проекте включено согласование, нажмите ✅ или ❌ на предложении.",
             )
             return
         binding = self.store.binding(room)
@@ -311,6 +305,21 @@ class Bot:
             self.store.create_project(slug, repository, branch)
             await self.tell(room, f"Проект {slug} создан. Добавьте файлы через /project_file_add.")
             return
+        if command == "project_approval":
+            if len(parts) not in {1, 2} or (len(parts) == 2 and parts[1] not in {"on", "off"}):
+                raise UserError("Используйте /project_approval <проект> [on|off].")
+            project = self.store.project(parts[0])
+            if project is None:
+                raise UserError("Проект с таким именем не найден.")
+            enabled = project.approval_required
+            if len(parts) == 2:
+                enabled = parts[1] == "on"
+                self.store.set_approval_required(project.slug, enabled)
+            status = "включено" if enabled else "выключено"
+            await self.tell(
+                room, f"Согласование правок в чате для проекта {project.slug} {status}."
+            )
+            return
         if command == "project_issues":
             if len(parts) not in {1, 2} or (
                 len(parts) == 2 and parts[1] not in {"on", "off", "sync"}
@@ -375,7 +384,10 @@ class Bot:
         op = await self.prepare(binding, op_id, "explicit", [message_id])
         if op:
             self.store.save(op)
-            await self.advance(op, binding)
+            if op.status == "pending":
+                await self.announce(op, binding.project)
+            else:
+                await self.advance(op, binding)
 
     async def review(self, room: Room, *, manual: bool = False) -> None:
         now = self.now()
@@ -557,7 +569,7 @@ class Bot:
             raise UserError("В переписке не удалось подтвердить основание для правки.")
         if kind == "explicit":
             evidence.add(trigger_ids[0])
-        base = await self.documents.head(project)
+        base = await self.pulls.snapshot(project, self.now())
         originals = await self.documents.read(project, base, list(dict.fromkeys(decision.paths)))
         if sum(len(text.encode()) for text in originals.values() if text) > MAX_EDIT_BYTES:
             raise UserError(
@@ -577,7 +589,7 @@ class Bot:
             binding_id=binding.id,
             created_at=now,
             kind=kind,
-            status="committing" if kind == "explicit" else "pending",
+            status="pending" if project.approval_required else "committing",
             next_at=now,
             base=base,
             explanation=plan.explanation.strip() or decision.explanation.strip(),
@@ -587,6 +599,9 @@ class Bot:
             sources={item: by_id[item].version for item in evidence},
             trigger_ids=trigger_ids,
             revisions=revisions,
+            via_pull=True,
+            approval_required=project.approval_required,
+            originals={path: originals[path] for path in changes},
         )
 
     def proposal_id_from_message(self, room: Room, message: RepliedMessage | None) -> str | None:
@@ -622,7 +637,12 @@ class Bot:
         if op is None or op.room != binding.room or op.binding_id != binding.id:
             raise UserError("Операция с таким ID не найдена в этой теме.")
         if command == "resend":
-            if op.status == "uncertain":
+            if op.via_pull:
+                if op.status != "committed":
+                    raise UserError("Правка ещё не вошла в слитый PR.")
+                if not set(op.paths).issubset(binding.project.paths):
+                    raise UserError("Список разрешённых файлов изменился.")
+            elif op.status == "uncertain":
                 if not await self.reconcile_uncertain(op, binding.project):
                     raise UserError(f"GitHub пока не подтвердил запись {op.id}.")
             elif op.status != "committed":
@@ -631,7 +651,12 @@ class Bot:
                 await self.notify_commit(op, binding.project)
             await self.send_files(op, binding.project)
             return
-        if op.status != "pending" or self.now() - op.created_at >= DAY:
+        if (
+            not op.via_pull
+            or not binding.project.approval_required
+            or op.status != "pending"
+            or self.now() - op.created_at >= DAY
+        ):
             raise UserError("Предложение уже закрыто или срок его действия истёк.")
         if message_id is not None:
             self.store.link_proposal_message(op, message_id)
@@ -655,12 +680,17 @@ class Bot:
         self.store.save(op)
         if callback_id is not None:
             await self.answer_callback(callback_id)
+        try:
+            await self.publish_status(op, "Правка согласована. Бот добавит её в PR.")
+        except ServiceError:
+            log.warning("Approval notice failed for operation %s", op.id)
         await self.advance(op, binding)
 
     def close(self, op: Operation, *, uncertain: bool = False) -> None:
         op.status = "uncertain" if uncertain else "closed"
         op.next_at = None
         op.changes = {}
+        op.originals = {}
         self.store.save(op)
 
     async def resume(self, op: Operation) -> None:
@@ -679,9 +709,17 @@ class Bot:
         if op.status == "committing":
             await self.advance(op, binding)
         elif op.status == "replan":
-            await self.replan(op, binding)
+            if op.via_pull:
+                await self.replan(op, binding)
+            else:
+                self.close(op)
+                await self.tell(op.room, "Старая правка не была записана. Используйте /update.")
         elif op.status == "committed":
-            await self.notify_commit(op, binding.project)
+            if op.via_pull:
+                op.next_at = None
+                self.store.save(op)
+            else:
+                await self.notify_commit(op, binding.project)
         elif op.status == "pending":
             await self.announce(op, binding.project)
 
@@ -690,7 +728,7 @@ class Bot:
         op.next_at = self.now() + 30 if op.attempts < MAX_ATTEMPTS else None
         self.store.save(op)
         try:
-            originals = await self.documents.read(project, op.base, op.paths)
+            originals = op.originals
             diff = "\n".join(
                 line
                 for path, content in op.changes.items()
@@ -730,44 +768,44 @@ class Bot:
             self.close(op)
             await self.tell(op.room, "Список разрешённых файлов изменился. Используйте /update.")
             return
+        if not op.via_pull:
+            await self.finish_legacy_operation(op, project)
+            return
+        try:
+            await self.pulls.publish(op, project, self.now())
+        except Conflict:
+            current = self.store.operation(op.id)
+            if current is not None and current.status == "committing":
+                await self.mark_conflict(current, binding)
+        except UserError as error:
+            current = self.store.operation(op.id)
+            if current is not None and current.status == "committing":
+                self.close(current)
+                await self.tell(current.room, str(error))
+        except ServiceError as error:
+            current = self.store.operation(op.id)
+            if current is None or current.status != "committing":
+                return
+            if current.failures == 0:
+                log.warning("Staging operation %s: %s", current.id, error)
+            current.next_at = self.now() + retry_delay(current.failures, error)
+            current.failures += 1
+            self.store.save(current)
+
+    async def finish_legacy_operation(self, op: Operation, project: Project) -> None:
         if op.attempts:
             try:
-                lookup = await self.documents.lookup(project, op.base, op.id)
-                if lookup.commit:
-                    contents = await self.documents.read(project, lookup.commit, op.paths)
-                    if contents != op.changes:
-                        await self.uncertain(op)
-                    else:
-                        await self.record_commit(
-                            op, project, lookup.commit, recovery_head=lookup.head
-                        )
+                if await self.reconcile_uncertain(op, project):
                     return
+                lookup = await self.documents.lookup(project, op.base, op.id)
             except (ServiceError, UserError):
                 await self.defer_recovery(op)
                 return
-            if lookup.base_reached and lookup.head != op.base:
-                await self.mark_conflict(op, binding)
-                return
-            if not lookup.base_reached or op.attempts >= MAX_ATTEMPTS:
+            if lookup.commit or not lookup.base_reached:
                 await self.uncertain(op)
                 return
-
-        op.attempts += 1
-        op.next_at = self.now() + 10 * op.attempts
-        self.store.save_commit_attempt(op)
-        try:
-            sha = await self.documents.commit(project, op.base, op.id, op.changes)
-        except Conflict:
-            # Resolve a possible success from an earlier attempt before rebuilding the edit.
-            op.next_at = self.now()
-            self.store.save(op)
-        except OutcomeUnknown:
-            return
-        except ServiceError as error:
-            self.close(op)
-            await self.tell(op.room, str(error))
-        else:
-            await self.record_commit(op, project, sha)
+        self.close(op)
+        await self.tell(op.room, "Старая правка не была записана. Используйте /update.")
 
     async def defer_recovery(self, op: Operation) -> None:
         if op.attempts >= MAX_ATTEMPTS:
@@ -801,7 +839,7 @@ class Bot:
         return True
 
     async def mark_conflict(self, op: Operation, binding: Binding) -> None:
-        if op.kind == "explicit" and op.revisions >= 1:
+        if op.revisions >= MAX_ATTEMPTS:
             self.close(op)
             await self.tell(op.room, "Ветка GitHub снова изменилась. Повторите /update.")
             return
@@ -815,25 +853,36 @@ class Bot:
             self.close(op)
             await self.tell(op.room, "Исходное сообщение изменилось. Используйте /update.")
             return
-        replacement_id = op.id if op.kind == "explicit" else operation_id(op.id, "replan")
+        replacement_id = operation_id(op.id, "replan") if op.approval_required else op.id
         try:
             replacement = self.store.operation(replacement_id) if replacement_id != op.id else None
             if replacement is None:
                 replacement = await self.prepare_replacement(binding, replacement_id, op)
-            if replacement:
-                self.store.save(replacement)
             if replacement is None or replacement_id != op.id:
-                self.close(op)
-            if op.kind == "proactive":
+                op.status, op.next_at = "closed", None
+                op.changes, op.originals = {}, {}
+                self.store.replace_pull_operation(op, replacement)
+            elif replacement is not None:
+                self.store.save(replacement)
+            if op.approval_required:
                 explanation = (
                     "Предложение пересмотрено. Подтвердите обновлённую версию."
-                    if replacement
+                    if replacement is not None and replacement.status == "pending"
                     else "Ветка изменилась. Предложение закрыто."
                 )
                 await self.publish_status(op, explanation)
         except (UserError, ServiceError) as error:
-            self.close(op)
-            await self.tell(op.room, str(error))
+            current = self.store.operation(op.id)
+            if current is not None and current.status == "replan":
+                if isinstance(error, UserError):
+                    self.close(current)
+                    await self.tell(current.room, str(error))
+                else:
+                    current.next_at = self.now() + retry_delay(current.failures, error)
+                    current.failures += 1
+                    self.store.save(current)
+            else:
+                log.warning("Proposal status update failed for operation %s", op.id)
 
     async def prepare_replacement(
         self, binding: Binding, replacement_id: str, op: Operation
@@ -928,3 +977,40 @@ class Bot:
                 op.room,
                 f"Отправка файлов прервалась. Повторите /resend {op.id}.\n{commit_url}",
             )
+
+    async def poll_pulls(self, now: int) -> bool:
+        pull = self.store.due_pull(now)
+        if pull is not None:
+            await self.pulls.poll(pull, now)
+        notice = self.store.due_pull_notice(now)
+        if notice is not None:
+            binding = self.store.binding(notice.room)
+            if (
+                binding is None
+                or binding.id != notice.binding_id
+                or not set(notice.paths).issubset(binding.project.paths)
+            ):
+                self.store.finish_pull_notice(notice)
+            else:
+                try:
+                    await self.messenger.document(
+                        notice.room,
+                        notice.filename,
+                        notice.diff,
+                        "text/plain",
+                        caption=notice.caption,
+                    )
+                except ServiceError as error:
+                    if isinstance(error, TelegramError) and error.status_code in {400, 403, 404}:
+                        self.store.finish_pull_notice(notice)
+                        log.warning(
+                            "Pull notification destination unavailable for %s", notice.pull_id
+                        )
+                    else:
+                        wait = retry_delay(notice.attempts, error)
+                        if isinstance(error, TelegramError):
+                            wait = max(wait, error.retry_after or 0)
+                        self.store.finish_pull_notice(notice, self.now() + wait)
+                else:
+                    self.store.finish_pull_notice(notice)
+        return pull is not None or notice is not None

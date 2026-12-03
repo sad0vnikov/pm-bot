@@ -66,7 +66,8 @@ async def process(store: Store, bot: Bot) -> None:
         room = store.due_room(now)
         if room:
             await bot.review(room)
-        if not (item or operation or room):
+        pull_work = await bot.poll_pulls(int(time.time()))
+        if not (item or operation or room or pull_work):
             await asyncio.sleep(0.5)
         else:
             await asyncio.sleep(0)

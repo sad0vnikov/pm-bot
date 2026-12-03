@@ -40,6 +40,26 @@ class Project:
     branch: str
     paths: tuple[str, ...]
     issues_enabled: bool = True
+    approval_required: bool = False
+
+
+@dataclass(frozen=True)
+class PullBatch:
+    id: str
+    project_slug: str
+    branch: str
+    base: str
+    number: int | None
+    state: Literal["active", "merged", "closed"]
+    attempts: int
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    state: Literal["open", "merged", "closed"]
+    head: str
+    merge_commit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -134,7 +154,7 @@ class Operation(BaseModel):
     binding_id: str
     created_at: int
     kind: Literal["explicit", "proactive"]
-    status: Literal["pending", "committing", "replan", "committed", "closed", "uncertain"]
+    status: Literal["pending", "committing", "replan", "staged", "committed", "closed", "uncertain"]
     next_at: int | None = None
     base: str
     explanation: str
@@ -147,6 +167,11 @@ class Operation(BaseModel):
     sent: list[str] = Field(default_factory=list)
     attempts: int = 0
     revisions: int = 0
+    via_pull: bool = False
+    approval_required: bool = False
+    pull_id: str | None = None
+    originals: dict[str, str | None] = Field(default_factory=dict)
+    failures: int = 0
 
     @property
     def room(self) -> Room:
