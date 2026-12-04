@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS pull_notices (
     pull_id TEXT NOT NULL REFERENCES pulls(id), binding_id TEXT NOT NULL,
     chat INTEGER NOT NULL, thread INTEGER NOT NULL, part INTEGER NOT NULL,
     filename TEXT NOT NULL, diff TEXT NOT NULL, caption TEXT NOT NULL, paths TEXT NOT NULL,
-    next_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, summary TEXT,
     PRIMARY KEY (pull_id, binding_id, chat, thread, part)
 );
 CREATE INDEX IF NOT EXISTS pull_notices_due ON pull_notices(next_at);
@@ -160,6 +160,7 @@ class PullNotice:
     caption: str
     paths: tuple[str, ...]
     attempts: int = 0
+    summary: str | None = None
 
 
 class Store:
@@ -177,6 +178,11 @@ class Store:
                 " DEFAULT 1 CHECK (issues_enabled IN (0, 1))"
             )
         with self.db:
+            notice_columns = {
+                row["name"] for row in self.db.execute("PRAGMA table_info(pull_notices)")
+            }
+            if "summary" not in notice_columns:
+                self.db.execute("ALTER TABLE pull_notices ADD COLUMN summary TEXT")
             if "approval_required" not in columns:
                 self.db.execute(
                     "ALTER TABLE projects ADD COLUMN approval_required INTEGER NOT NULL"
@@ -387,9 +393,12 @@ class Store:
             row["caption"],
             tuple(json.loads(row["paths"])),
             row["attempts"],
+            row["summary"],
         )
 
-    def finish_pull_notice(self, notice: PullNotice, retry_at: int | None = None) -> None:
+    def finish_pull_notice(
+        self, notice: PullNotice, retry_at: int | None = None, *, summary: str | None = None
+    ) -> None:
         key = (
             notice.pull_id,
             notice.binding_id,
@@ -403,8 +412,9 @@ class Store:
                 self.db.execute("DELETE FROM pull_notices" + where, key)
             else:
                 self.db.execute(
-                    "UPDATE pull_notices SET next_at = ?, attempts = attempts + 1" + where,
-                    (retry_at, *key),
+                    "UPDATE pull_notices SET next_at = ?, attempts = attempts + 1, "
+                    "summary = COALESCE(?, summary)" + where,
+                    (retry_at, summary, *key),
                 )
 
     def set_issues_enabled(self, slug: str, enabled: bool) -> bool:

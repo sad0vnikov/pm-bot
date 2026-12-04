@@ -42,6 +42,8 @@ ADMIN_COMMANDS = {
 }
 PROPOSAL_COMMANDS = {"approve", "reject", "resend"}
 MAX_ATTEMPTS = 3
+MAX_SUMMARY_DIFF_BYTES = 24 * 1024
+MAX_SUMMARY_CHARS = 400
 SUMMARY = "@summary"
 
 
@@ -77,6 +79,8 @@ class Editor(Protocol):
     async def edit(
         self, decision: Decision, request: str, notes: list[Note], originals: dict[str, str | None]
     ) -> EditPlan: ...
+
+    async def summarize_changes(self, diff: str) -> str: ...
 
 
 def operation_id(*parts: str | int) -> str:
@@ -992,13 +996,24 @@ class Bot:
             ):
                 self.store.finish_pull_notice(notice)
             else:
+                summary = notice.summary
+                if summary is None and len(notice.diff.encode()) <= MAX_SUMMARY_DIFF_BYTES:
+                    try:
+                        summary = await self.editor.summarize_changes(notice.diff)
+                    except ServiceError:
+                        log.warning("Pull notification summary unavailable for %s", notice.pull_id)
+                header, _, fallback = notice.caption.partition("\n\n")
+                header = header.partition("\nФайлы из коммитов\n")[0]
+                text = summary or fallback or "Саммари недоступно. Правки в приложенном диффе."
+                if len(text) > MAX_SUMMARY_CHARS:
+                    text = text[: MAX_SUMMARY_CHARS - 1].rstrip() + "…"
                 try:
                     await self.messenger.document(
                         notice.room,
                         notice.filename,
                         notice.diff,
                         "text/plain",
-                        caption=notice.caption,
+                        caption=f"{header}\n\n{text}",
                     )
                 except ServiceError as error:
                     if isinstance(error, TelegramError) and error.status_code in {400, 403, 404}:
@@ -1010,7 +1025,7 @@ class Bot:
                         wait = retry_delay(notice.attempts, error)
                         if isinstance(error, TelegramError):
                             wait = max(wait, error.retry_after or 0)
-                        self.store.finish_pull_notice(notice, self.now() + wait)
+                        self.store.finish_pull_notice(notice, self.now() + wait, summary=summary)
                 else:
                     self.store.finish_pull_notice(notice)
         return pull is not None or notice is not None

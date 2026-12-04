@@ -233,6 +233,8 @@ class FakeEditor:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, list[str]]] = []
         self.originals: list[dict[str, str | None]] = []
+        self.summary_diffs: list[str] = []
+        self.fail_summary = False
 
     async def classify(
         self,
@@ -270,6 +272,17 @@ class FakeEditor:
                     )
                 )
         return EditPlan(explanation="Зафиксировали срок.", files=edits)
+
+    async def summarize_changes(self, diff: str) -> str:
+        self.summary_diffs.append(diff)
+        if self.fail_summary:
+            raise ServiceError("model unavailable")
+        additions = [
+            line[1:]
+            for line in diff.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        ]
+        return "Кратко\n" + "\n".join(additions)
 
 
 class LimitedReviewEditor(FakeEditor):
@@ -1270,12 +1283,14 @@ async def test_default_batches_updates_and_delivers_each_topics_diff_after_merge
 ) -> None:
     s = scenario
     await s.setup_chats()
-    s.bot.editor = AppendEditor()
+    editor = AppendEditor()
+    s.bot.editor = editor
     other_topic = Room(ALPHA.chat_id, 13)
     s.telegram.messages.clear()
 
     await s.say(ALPHA, "/update Альфа изменит срок")
     await s.bot.poll_pulls(s.time)
+    await s.say(ALPHA, "/update Альфа уточнит чеклист")
     await s.say(other_topic, "решили: бета добавит проверку")
     await s.say(other_topic, "/review")
     await s.due()
@@ -1284,9 +1299,10 @@ async def test_default_batches_updates_and_delivers_each_topics_diff_after_merge
     await s.bot.review(BETA)
     await s.due()
     await s.bot.poll_pulls(s.time)
-    assert len(s.github.commits) == 3 and len(s.github.pulls) == 1
+    assert len(s.github.commits) == 4 and len(s.github.pulls) == 1
     assert s.github.heads["org/alpha"] == "base"
     assert not s.telegram.messages and not s.telegram.documents
+    assert not editor.summary_diffs
     assert s.store.due_issue_job(s.time) is None
 
     branch, _ = s.github.pulls["org/alpha", 1]
@@ -1296,23 +1312,27 @@ async def test_default_batches_updates_and_delivers_each_topics_diff_after_merge
     for _ in range(5):
         await s.bot.poll_pulls(s.time)
     changed = {
-        ALPHA: "Альфа изменит срок",
-        other_topic: "решили: бета добавит проверку",
-        BETA: "решили: гамма обновит отчёт",
+        ALPHA: {"Альфа изменит срок", "Альфа уточнит чеклист"},
+        other_topic: {"решили: бета добавит проверку"},
+        BETA: {"решили: гамма обновит отчёт"},
     }
+    all_changes = changed[ALPHA] | changed[other_topic] | changed[BETA]
     assert len(s.telegram.documents) == 3
     for room, path, diff, caption in s.telegram.documents:
         assert path == "pr-1.diff" and caption is not None
         assert "https://github.com/org/alpha/pull/1" in caption
-        assert f"+{changed[room]}\n" in diff
-        assert {text for text in changed.values() if text in diff} == {changed[room]}
+        assert "Кратко\n" in caption and "/resend" not in caption
+        assert {text for text in all_changes if text in caption} == changed[room]
+        assert {text for text in all_changes if f"+{text}\n" in diff} == changed[room]
+        assert diff in editor.summary_diffs
+    assert len(editor.summary_diffs) == 3
     assert s.store.due_issue_job(s.time) is not None
 
     await s.say(ALPHA, "/update Добавь новое решение")
     await s.bot.poll_pulls(s.time)
     new_branch, pr = s.github.pulls["org/alpha", 2]
     assert pr.state == "open" and new_branch != branch
-    assert s.github.parents["org/alpha", "commit-4"] == f"{method}-1"
+    assert s.github.parents["org/alpha", "commit-5"] == f"{method}-1"
     assert len(s.telegram.documents) == 3
 
 
@@ -1428,7 +1448,8 @@ async def test_closed_pr_is_not_reported_and_next_edit_starts_fresh(scenario: Sc
 async def test_retries_diff_delivery_after_restart_and_checks_binding(scenario: Scenario) -> None:
     s = scenario
     await s.setup_chats()
-    s.bot.editor = AppendEditor()
+    editor = AppendEditor()
+    s.bot.editor = editor
     await s.say(ALPHA, "/update Правка для альфы")
     await s.say(BETA, "/update Правка прежней привязки")
     await s.say(BETA, "/unbind", username="lead_pm")
@@ -1436,7 +1457,9 @@ async def test_retries_diff_delivery_after_restart_and_checks_binding(scenario: 
     await s.say(BETA, "/update Правка новой привязки")
     s.telegram.fail_file = "pr-1.diff"
     await s.merge()
+    await s.bot.poll_pulls(s.time)
     assert not s.telegram.documents
+    assert len(editor.summary_diffs) == 1
     s.reopen()
     s.telegram.fail_file = None
     s.time += 60
@@ -1446,6 +1469,56 @@ async def test_retries_diff_delivery_after_restart_and_checks_binding(scenario: 
     assert len(s.telegram.documents) == 2
     [beta] = [diff for room, _, diff, _ in s.telegram.documents if room == BETA]
     assert "+Правка новой привязки" in beta and "Правка прежней привязки" not in beta
+    assert len(editor.summary_diffs) == 2
+    assert all("Правка прежней привязки" not in diff for diff in editor.summary_diffs)
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_merge_notice_uses_edit_explanations_when_summary_is_unavailable(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, oversized: bool
+) -> None:
+    s = scenario
+    await s.setup_chats()
+    s.editor.fail_summary = True
+    if oversized:
+        monkeypatch.setattr("pm_bot.bot.MAX_SUMMARY_DIFF_BYTES", 1)
+
+    await s.say(ALPHA, "/update Зафиксируй срок")
+    await s.merge()
+
+    [(_, _, diff, caption)] = s.telegram.documents
+    assert "+Срок — пятница." in diff
+    assert caption is not None and caption.endswith("• Зафиксировали срок.")
+    assert "/resend" not in caption
+    assert len(s.editor.summary_diffs) == (0 if oversized else 1)
+    assert s.store.due_issue_job(s.time) is not None
+
+
+async def test_queued_notice_from_previous_version_gets_a_summary(scenario: Scenario) -> None:
+    s = scenario
+    await s.setup_chats()
+    await s.say(ALPHA, "/update Зафиксируй срок")
+    s.telegram.fail_file = "pr-1.diff"
+    await s.merge()
+    with s.store.db:
+        s.store.db.execute("ALTER TABLE pull_notices DROP COLUMN summary")
+        s.store.db.execute(
+            "UPDATE pull_notices SET caption = ?",
+            (
+                "В GitHub влит PR #1.\nhttps://github.com/org/alpha/pull/1\n"
+                "Файлы из коммитов\n/resend old-operation",
+            ),
+        )
+
+    s.reopen()
+    s.telegram.fail_file = None
+    s.time += 60
+    await s.bot.poll_pulls(s.time)
+
+    [(_, _, _, caption)] = s.telegram.documents
+    assert caption is not None and "Срок — пятница." in caption
+    assert "https://github.com/org/alpha/pull/1" in caption
+    assert "/resend" not in caption
 
 
 async def test_restart_closes_legacy_pending_and_never_writes_legacy_commit(

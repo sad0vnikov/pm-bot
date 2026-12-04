@@ -234,9 +234,11 @@ async def test_openai_responses_use_typed_output_and_only_needed_input() -> None
         assert not body.get("tools")
         inputs = json.loads(body["input"])
         assert "240123456" not in body["input"]
-        assert inputs["messages"] == [{"id": 12, "text": "Решили в пятницу", "author": 1}]
+        schema = body["text"]["format"]["name"]
+        if schema in {"Decision", "EditPlan"}:
+            assert inputs["messages"] == [{"id": 12, "text": "Решили в пятницу", "author": 1}]
         result: dict[str, Any]
-        if body["text"]["format"]["name"] == "Decision":
+        if schema == "Decision":
             assert inputs["allowed_paths"] == ["docs/requirements.md"]
             assert "documents" not in inputs
             result = {
@@ -245,7 +247,7 @@ async def test_openai_responses_use_typed_output_and_only_needed_input() -> None
                 "paths": ["docs/requirements.md"],
                 "source_ids": [12],
             }
-        else:
+        elif schema == "EditPlan":
             assert inputs["documents"] == {"docs/requirements.md": "# Deadline\nTBD"}
             result = {
                 "explanation": "Срок",
@@ -257,6 +259,10 @@ async def test_openai_responses_use_typed_output_and_only_needed_input() -> None
                     }
                 ],
             }
+        else:
+            assert schema == "DocumentationSummary"
+            assert inputs == {"diff": "--- docs/requirements.md\n-TBD\n+Пятница\n"}
+            result = {"summary": "Срок перенесён с TBD на пятницу."}
         return httpx.Response(
             200,
             json={
@@ -292,6 +298,8 @@ async def test_openai_responses_use_typed_output_and_only_needed_input() -> None
         assert decision.action == "change"
         plan = await editor.edit(decision, "", notes, {"docs/requirements.md": "# Deadline\nTBD"})
         assert plan.files[0].replacements[0].after == "Пятница"
+        summary = await editor.summarize_changes("--- docs/requirements.md\n-TBD\n+Пятница\n")
+        assert summary == "Срок перенесён с TBD на пятницу."
 
 
 async def test_openai_failure_is_sanitized() -> None:

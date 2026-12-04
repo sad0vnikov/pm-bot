@@ -73,25 +73,27 @@ def pull_notices(
         paths = allowed.intersection(op.paths)
         diff = document_diff(op, paths)
         if diff:
-            diffs.setdefault((op.room, op.binding_id), []).append((diff, paths, op.id))
+            explanation = op.explanation.strip() if paths.issuperset(op.paths) else ""
+            diffs.setdefault((op.room, op.binding_id), []).append((diff, paths, explanation))
     url = f"https://github.com/{project.repository}/pull/{number}"
     notices = []
     for (room, binding_id), patches in diffs.items():
         groups: list[list[tuple[str, set[str], str]]] = [[]]
         size = 0
-        for patch, paths, operation_id in patches:
+        for patch, paths, explanation in patches:
             weight = len(patch.encode())
             if size + weight > MAX_NOTICE_BYTES and groups[-1]:
                 groups.append([])
                 size = 0
-            groups[-1].append((patch, paths, operation_id))
+            groups[-1].append((patch, paths, explanation))
             size += weight
         for part, group in enumerate(groups, 1):
             suffix = f"-{part}" if len(groups) > 1 else ""
-            caption = f"В GitHub влит PR #{number}. Правки из этой темы."
+            caption = f"Документация обновлена в PR #{number}."
             if suffix:
                 caption += f" Часть {part} из {len(groups)}."
-            commands = "\n".join(f"/resend {operation_id}" for _, _, operation_id in group[:8])
+            explanations = dict.fromkeys(explanation for _, _, explanation in group if explanation)
+            fallback = "\n".join(f"• {explanation}" for explanation in explanations)
             notices.append(
                 PullNotice(
                     pull.id,
@@ -100,7 +102,7 @@ def pull_notices(
                     part,
                     f"pr-{number}{suffix}.diff",
                     "\n".join(patch for patch, _, _ in group),
-                    f"{caption}\n{url}\nФайлы из коммитов\n{commands}",
+                    f"{caption}\n{url}\n\n{fallback}",
                     tuple(sorted(set().union(*(paths for _, paths, _ in group)))),
                 )
             )
